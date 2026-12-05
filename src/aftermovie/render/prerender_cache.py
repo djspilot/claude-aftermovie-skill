@@ -48,7 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
-CACHE_SCHEMA_VERSION = 2  # v2: true-integral speed ramps, reframe & audio-gate in key
+CACHE_SCHEMA_VERSION = 3  # v3: HDR->SDR tonemap option in prerender cache key
 
 
 def _max_bytes() -> int:
@@ -82,6 +82,7 @@ class PrerenderOpts:
     keep_audio: bool
     audio_interest_threshold: float
     enable_reframe: bool = True
+    enable_tonemap: bool = True
 
 
 # ---- PrerenderCache ---------------------------------------------------------
@@ -208,6 +209,7 @@ class PrerenderCache:
             audio_muted,
             "1" if opts.enable_reframe else "0",
             reframe_sig,
+            "1" if opts.enable_tonemap else "0",
             # Color-consistency nudge — same span, different brightness
             # correction must be a different cached clip.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",

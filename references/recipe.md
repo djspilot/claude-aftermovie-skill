@@ -46,7 +46,7 @@ High raw scores alone aren't enough to make a good montage. Before and during be
 
 Librosa analyzes the song (cached on disk under `~/.skills-data/aftermovie/song-cache/`) for tempo, beat grid, downbeats, intro boundary, and structural sections (`intro`, `verse`, `build`, `chorus`, `outro`):
 
-1. **Intro hold** — cuts wait until `intro_end_s` (when onset energy rises meaningfully) so the opening shot breathes with the music rather than chopping on a quiet intro.
+1. **Intro hold (or drop-hook start)** — by default cuts wait until `intro_end_s` so the opening shot breathes with the music. Pass `--start-at-drop` (or `start_at_drop: true` in MCP / GUI) to jump straight to the song's strongest `build → drop` hook (ideal for 30–45s Reels or tracks with long slow intros).
 2. **Section-aware phrasing** — `pace` (`slow`, `medium`, `fast`) controls cut density, tightening into faster cuts on `build` and `chorus` sections and relaxing on `verse` / `outro`.
 3. **Hero moments on downbeats** — highest-scoring candidates are prioritized on musical downbeats and section drops (`chorus` / `build` lifts).
 

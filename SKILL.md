@@ -38,7 +38,7 @@ When the MCP server is connected, tools prefixed `mcp__aftermovie__*` are availa
 1. `mcp__aftermovie__list_themes` / `mcp__aftermovie__aftermovie_list_luts` — if the user is vague, show the four themes or available LUTs and let them pick.
 2. `mcp__aftermovie__analyze_folder({path})` — returns `{job_id, catalog_id, cached}`. If `job_id` is set, poll `get_job` until `status == "done"`. If `cached` is true, the catalog already exists and you can skip straight to step 3.
 3. `mcp__aftermovie__inspect_clip({catalog_id, clip_path})` — optional deep dive into a specific clip's telemetry, quality, faces, and energy curves.
-4. `mcp__aftermovie__propose_plan({catalog_id, song_path, theme, target_length_s?, aspect})` — synchronous, returns `{plan_id, summary: {n_cuts, total_length_s, sources_used, bpm}}`. Respects per-folder favorites/bans/trims saved from `aftermovie select`. Show the summary to the user.
+4. `mcp__aftermovie__propose_plan({catalog_id, song_path, theme, target_length_s?, aspect, start_at_drop?, tonemap?})` — synchronous, returns `{plan_id, summary: {n_cuts, total_length_s, sources_used, bpm}}`. Respects per-folder favorites/bans/trims saved from `aftermovie select`. Pass `start_at_drop: true` to jump straight to the song's build/drop hook on short Reels. Show the summary to the user.
 5. `mcp__aftermovie__get_plan({plan_id})` — fetch full entries (including `reasons` and `components`) if the user wants to inspect them.
 6. If the user wants changes, `mcp__aftermovie__tweak_plan({plan_id, ops})` returns a new `plan_id`. Supported ops:
    - `{op: "exclude_source", source}` — drop all cuts from one source file
@@ -152,7 +152,7 @@ If they want a different length, pace, or theme, call `propose_plan` again with 
 
 1. **Analyze** — scan video files, Live Photos, and stills in parallel (with per-clip disk caching). Extract GoPro GPMF telemetry (`ACCL`, `GYRO`, `GPS5`/`GPS9`) + streaming HiLight tags (`HMMT`), per-second motion energy (`YDIF`), audio RMS, optional face detections, sharpness/exposure quality, and perceptual/semantic embeddings. Write `catalog.json`.
 2. **Score** — librosa tempo + beats + downbeats + intro boundary + song sections (cached on disk). Score every candidate window across 11 components (HiLight, accel jump, GPS speed, gyro spin, motion, audio, audio peak, face, user favorite, blurry/exposure penalties), deduplicate near-identical shots, suppress rapid bursts, and greedy-fill beat slots. Write `plan.json`.
-3. **Render** — parallel per-cut ffmpeg passes (trim, scale/crop or face-tracked reframe, smooth speed ramp, optional stabilization, LUT) with prerender caching. Concat or `filter_complex` transitions + title cards, loudness normalization, and voice-aware sidechain music ducking. Write the MP4.
+3. **Render** — parallel per-cut ffmpeg passes (trim, scale/crop or face-tracked reframe, smooth speed ramp, optional stabilization, automatic HDR → SDR tone-mapping on HLG/PQ/Dolby Vision clips, LUT) with prerender caching. Concat or `filter_complex` transitions + title cards, loudness normalization, and voice-aware sidechain music ducking. Write the MP4.
 
 See [references/recipe.md](references/recipe.md) for the editorial reasoning, [references/themes.md](references/themes.md) for theme specs, and [references/gpmf.md](references/gpmf.md) for telemetry format.
 

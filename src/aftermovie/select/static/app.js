@@ -30,6 +30,8 @@
   let searchQuery = "";
   let currentPlan = null;
   let inspectedEntryIdx = null;
+  let focusedGridIdx = -1;
+  let draggedPlanIdx = null;
   let lastFocusedBeforeModal = null;
 
   const $ = (sel) => document.querySelector(sel);
@@ -56,8 +58,11 @@
     visualDup: $("#visual-dup"),
     strictChrono: $("#strict-chrono"),
     stabilize: $("#stabilize"),
+    tonemap: $("#tonemap"),
+    startAtDrop: $("#start-at-drop"),
     selectAll: $("#select-all"),
     deselectAll: $("#deselect-all"),
+    shortcutsBtn: $("#shortcuts-btn"),
     gridSearch: $("#grid-search"),
     generatePlanBtn: $("#generate-plan-btn"),
     render: $("#render"),
@@ -364,6 +369,8 @@
       visual_dup_threshold: clampInt(els.visualDup.value, 0, 64, 8),
       strict_chronological: els.strictChrono.checked || null,
       stabilize: (els.stabilize && els.stabilize.checked) || null,
+      no_tonemap: (els.tonemap && !els.tonemap.checked) || null,
+      start_at_drop: (els.startAtDrop && els.startAtDrop.checked) || null,
     });
     if (isPreview) Object.assign(body, { preview: true });
     return body;
@@ -535,6 +542,8 @@
     ];
     if (body.strict_chronological) bits.push("strict_chrono");
     if (body.stabilize) bits.push("stabilize");
+    if (body.no_tonemap) bits.push("no_tonemap");
+    if (body.start_at_drop) bits.push("start_at_drop");
     if (body.no_speed_ramp) bits.push("no_speed_ramp");
     if (body.no_reframe) bits.push("no_reframe");
     if (body.preview) bits.push("preview");
@@ -793,6 +802,7 @@
       inspectedEntryIdx = null;
       els.planInspector.classList.add("hidden");
     }
+    if (lastSongInfo) renderSparkline(lastSongInfo);
   }
 
   function buildPlanTile(entry, idx = 0, total = 1) {
@@ -873,8 +883,48 @@
     if (entry.pinned) node.classList.add("is-pinned");
     if (inspectedEntryIdx === idx) node.classList.add("is-inspected");
     node.dataset.index = String(idx);
+    node.draggable = true;
 
-    node.addEventListener("click", () => openPlanInspector(idx));
+    node.addEventListener("dragstart", (e) => {
+      draggedPlanIdx = idx;
+      node.classList.add("is-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(idx));
+      }
+    });
+    node.addEventListener("dragover", (e) => {
+      if (draggedPlanIdx == null || draggedPlanIdx === idx) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      node.classList.add("is-drag-over");
+    });
+    node.addEventListener("dragleave", () => {
+      node.classList.remove("is-drag-over");
+    });
+    node.addEventListener("drop", (e) => {
+      e.preventDefault();
+      node.classList.remove("is-drag-over");
+      const fromIdx = draggedPlanIdx != null
+        ? draggedPlanIdx
+        : Number(e.dataTransfer ? e.dataTransfer.getData("text/plain") : NaN);
+      draggedPlanIdx = null;
+      if (Number.isInteger(fromIdx) && fromIdx >= 0 && fromIdx !== idx) {
+        editPlan([{ op: "reorder", from_index: fromIdx, to_index: idx }], idx);
+      }
+    });
+    node.addEventListener("dragend", () => {
+      draggedPlanIdx = null;
+      node.classList.remove("is-dragging");
+      for (const tile of els.planTimeline.children) {
+        tile.classList.remove("is-drag-over");
+      }
+    });
+
+    node.addEventListener("click", () => {
+      openPlanInspector(idx);
+      seekSongToPlanEntry(entry);
+    });
 
     const leftBtn = node.querySelector(".plan-move-left");
     const rightBtn = node.querySelector(".plan-move-right");
@@ -1441,10 +1491,56 @@
     poly.setAttribute("stroke-linejoin", "round");
     els.songSparkline.appendChild(poly);
 
-    // 3. Target-length cutoff marker when shorter than full song.
+    // 3. Plan cut-marker ticks synced to the active plan.
+    if (dur > 0 && currentPlan) {
+      const entries = extractPlanEntries(currentPlan);
+      const startOffset = Number(currentPlan.song_start_s || 0);
+      let cursor = startOffset;
+      entries.forEach((entry, idx) => {
+        const tCut = Number.isFinite(Number(entry.beat_time_s)) && Number(entry.beat_time_s) >= startOffset
+          ? Number(entry.beat_time_s)
+          : cursor;
+        const cutDur = Number(entry.out_duration_s) || (Number(entry.end_s) - Number(entry.start_s)) || 0;
+        cursor = tCut + cutDur;
+        if (tCut < 0 || tCut > dur) return;
+        const x = (tCut / dur) * w;
+        const tick = document.createElementNS(ns, "line");
+        tick.setAttribute("x1", x.toFixed(2));
+        tick.setAttribute("x2", x.toFixed(2));
+        tick.setAttribute("y1", idx === inspectedEntryIdx ? "0" : String(h - 7));
+        tick.setAttribute("y2", String(h));
+        tick.setAttribute("stroke", idx === inspectedEntryIdx ? "#ffffff" : "rgba(255,255,255,0.45)");
+        tick.setAttribute("stroke-width", idx === inspectedEntryIdx ? "1.6" : "0.9");
+        tick.setAttribute("class", "sparkline-cut");
+        els.songSparkline.appendChild(tick);
+      });
+    }
+
+    // 4. Drop-hook start marker when "Start at drop" is active.
+    if (dur > 0 && els.startAtDrop && els.startAtDrop.checked && isObj) {
+      const dropStart = Number(infoOrSamples.drop_start_s || 0);
+      if (dropStart > 0 && dropStart < dur) {
+        const dx = (dropStart / dur) * w;
+        const dLine = document.createElementNS(ns, "line");
+        dLine.setAttribute("x1", dx.toFixed(2));
+        dLine.setAttribute("x2", dx.toFixed(2));
+        dLine.setAttribute("y1", "0");
+        dLine.setAttribute("y2", String(h));
+        dLine.setAttribute("stroke", "#4ef2c9");
+        dLine.setAttribute("stroke-width", "1.5");
+        dLine.setAttribute("stroke-dasharray", "2 2");
+        els.songSparkline.appendChild(dLine);
+      }
+    }
+
+    // 5. Target-length cutoff marker when shorter than full song.
     const maxLen = resolveMaxLength();
     if (dur > 0 && maxLen != null && maxLen < dur) {
-      const cx = (maxLen / dur) * w;
+      const startBase = (els.startAtDrop && els.startAtDrop.checked && isObj)
+        ? Number(infoOrSamples.drop_start_s || 0)
+        : 0;
+      const cutoff = Math.min(dur, startBase + maxLen);
+      const cx = (cutoff / dur) * w;
       const line = document.createElementNS(ns, "line");
       line.setAttribute("x1", cx.toFixed(2));
       line.setAttribute("x2", cx.toFixed(2));
@@ -1455,6 +1551,98 @@
       line.setAttribute("stroke-dasharray", "3 2");
       els.songSparkline.appendChild(line);
     }
+
+    // 6. Live audio playhead line.
+    const playhead = document.createElementNS(ns, "line");
+    playhead.setAttribute("class", "sparkline-playhead");
+    playhead.setAttribute("x1", "0");
+    playhead.setAttribute("x2", "0");
+    playhead.setAttribute("y1", "0");
+    playhead.setAttribute("y2", String(h));
+    playhead.setAttribute("stroke", "#ffffff");
+    playhead.setAttribute("stroke-width", "1.4");
+    playhead.setAttribute("opacity", "0");
+    els.songSparkline.appendChild(playhead);
+    updateSparklinePlayhead();
+  }
+
+  function updateSparklinePlayhead() {
+    if (!els.songSparkline || !els.songAudio) return;
+    const head = els.songSparkline.querySelector(".sparkline-playhead");
+    if (!head) return;
+    const dur = Number(els.songAudio.duration) || Number(lastSongInfo && lastSongInfo.duration_s) || 0;
+    const cur = Number(els.songAudio.currentTime) || 0;
+    if (dur <= 0 || cur <= 0) {
+      head.setAttribute("opacity", "0");
+      els.songSparkline.setAttribute("aria-valuenow", "0");
+      return;
+    }
+    const frac = Math.max(0, Math.min(1, cur / dur));
+    const x = (frac * 200).toFixed(2);
+    head.setAttribute("x1", x);
+    head.setAttribute("x2", x);
+    head.setAttribute("opacity", "0.95");
+    els.songSparkline.setAttribute("aria-valuenow", String(Math.round(frac * 100)));
+  }
+
+  function seekSongToFraction(frac) {
+    if (!els.songAudio || !currentSongPath) return;
+    const dur = Number(els.songAudio.duration) || Number(lastSongInfo && lastSongInfo.duration_s) || 0;
+    if (dur <= 0) return;
+    const clamped = Math.max(0, Math.min(1, frac));
+    try {
+      els.songAudio.currentTime = clamped * dur;
+      updateSparklinePlayhead();
+      if (els.songAudio.paused) {
+        els.songAudio.play().catch(() => {});
+      }
+    } catch {
+      // Audio metadata not ready yet — ignore silently.
+    }
+  }
+
+  function seekSongToPlanEntry(entry) {
+    if (!entry || !els.songAudio || !currentSongPath) return;
+    const dur = Number(els.songAudio.duration) || Number(lastSongInfo && lastSongInfo.duration_s) || 0;
+    if (dur <= 0) return;
+    const startOffset = Number((currentPlan && currentPlan.song_start_s) || 0);
+    const beatT = Number(entry.beat_time_s || 0);
+    const targetT = beatT >= startOffset ? beatT : startOffset + beatT;
+    if (targetT >= 0 && targetT <= dur) {
+      try {
+        els.songAudio.currentTime = targetT;
+        updateSparklinePlayhead();
+      } catch {
+        // ignore if audio not seekable yet
+      }
+    }
+    if (lastSongInfo) renderSparkline(lastSongInfo);
+  }
+
+  function setFocusedGridCell(nextIdx) {
+    const cells = Array.from(els.grid ? els.grid.children : []);
+    if (!cells.length) {
+      focusedGridIdx = -1;
+      return null;
+    }
+    const clamped = Math.max(0, Math.min(cells.length - 1, nextIdx));
+    focusedGridIdx = clamped;
+    cells.forEach((c, i) => c.classList.toggle("is-kbd-focus", i === clamped));
+    const cell = cells[clamped];
+    if (cell && typeof cell.scrollIntoView === "function") {
+      cell.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    return cell;
+  }
+
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
+  function showShortcutsHelp() {
+    toast("Shortcuts: ←/→ navigate · Space play/pause · F favorite · X exclude · Drag cuts to reorder");
   }
 
   async function setSong(path) {
@@ -1613,11 +1801,115 @@
       if (lastSongInfo) renderSparkline(lastSongInfo);
     });
   }
+  if (els.startAtDrop) {
+    els.startAtDrop.addEventListener("change", () => {
+      if (lastSongInfo) renderSparkline(lastSongInfo);
+    });
+  }
+  if (els.shortcutsBtn) {
+    els.shortcutsBtn.addEventListener("click", showShortcutsHelp);
+  }
+  if (els.songSparkline) {
+    els.songSparkline.addEventListener("click", (e) => {
+      const rect = els.songSparkline.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      seekSongToFraction((e.clientX - rect.left) / rect.width);
+    });
+    els.songSparkline.addEventListener("keydown", (e) => {
+      if (!els.songAudio) return;
+      const dur = Number(els.songAudio.duration) || Number(lastSongInfo && lastSongInfo.duration_s) || 0;
+      if (dur <= 0) return;
+      const cur = Number(els.songAudio.currentTime) || 0;
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        seekSongToFraction((cur + 5) / dur);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekSongToFraction((cur - 5) / dur);
+      }
+    });
+  }
+  if (els.songAudio) {
+    els.songAudio.addEventListener("timeupdate", updateSparklinePlayhead);
+    els.songAudio.addEventListener("seeked", updateSparklinePlayhead);
+    els.songAudio.addEventListener("ended", updateSparklinePlayhead);
+  }
+
   els.modalClose.addEventListener("click", closeModal);
   els.copyPath.addEventListener("click", copyPath);
   els.modal.addEventListener("click", (e) => { if (e.target === els.modal) closeModal(); });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !els.modal.classList.contains("hidden")) closeModal();
+    const modalOpen = !els.modal.classList.contains("hidden");
+    if (e.key === "Escape" && modalOpen) {
+      closeModal();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+
+    if (modalOpen) {
+      if (e.key === " " && els.modalVideo && !els.modalVideo.classList.contains("hidden")) {
+        e.preventDefault();
+        if (els.modalVideo.paused) els.modalVideo.play().catch(() => {});
+        else els.modalVideo.pause();
+      }
+      return;
+    }
+
+    if (e.key === "?") {
+      e.preventDefault();
+      showShortcutsHelp();
+      return;
+    }
+    if (e.key === " ") {
+      // Let focused buttons/thumb-wraps handle Space natively; otherwise toggle song audio.
+      const activeTag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+      if (activeTag === "BUTTON" || (document.activeElement && document.activeElement.classList.contains("thumb-wrap"))) {
+        return;
+      }
+      if (els.songAudio && currentSongPath) {
+        e.preventDefault();
+        if (els.songAudio.paused) els.songAudio.play().catch(() => {});
+        else els.songAudio.pause();
+      }
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      if (e.target === els.songSparkline) return;
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      if (inspectedEntryIdx != null && currentPlan) {
+        const entries = extractPlanEntries(currentPlan);
+        if (entries.length) {
+          e.preventDefault();
+          const next = Math.max(0, Math.min(entries.length - 1, inspectedEntryIdx + delta));
+          openPlanInspector(next);
+          seekSongToPlanEntry(entries[next]);
+          return;
+        }
+      }
+      const cells = Array.from(els.grid ? els.grid.children : []);
+      if (cells.length) {
+        e.preventDefault();
+        const start = focusedGridIdx < 0 ? (delta > 0 ? 0 : cells.length - 1) : focusedGridIdx + delta;
+        setFocusedGridCell(start);
+      }
+      return;
+    }
+    if (e.key === "f" || e.key === "F" || e.key === "x" || e.key === "X") {
+      const cells = Array.from(els.grid ? els.grid.children : []);
+      if (!cells.length) return;
+      const cell = focusedGridIdx >= 0 && focusedGridIdx < cells.length
+        ? cells[focusedGridIdx]
+        : setFocusedGridCell(0);
+      if (!cell || !cell.dataset.path) return;
+      e.preventDefault();
+      if (e.key === "f" || e.key === "F") {
+        togglePreference(cell, cell.dataset.path, "favorited");
+      } else if (e.shiftKey) {
+        togglePreference(cell, cell.dataset.path, "banned");
+      } else {
+        toggle(cell, cell.dataset.path);
+      }
+    }
   });
 
   els.importBtn.addEventListener("click", () => startImport(false));

@@ -132,6 +132,16 @@
           <input id="stabilize" type="checkbox">
           <span>Stabilize</span>
         </label>
+        <label class="check"
+               title="Automatically tone-map HDR (iPhone Dolby Vision / GoPro 10-bit HLG) clips to SDR Rec.709 before LUT grading.">
+          <input id="tonemap" type="checkbox" checked>
+          <span>HDR tone-map</span>
+        </label>
+        <label class="check"
+               title="Skip slow song intros and start the soundtrack at the song's strongest build/drop hook (great for 30-45s Reels).">
+          <input id="start-at-drop" type="checkbox">
+          <span>Start at drop</span>
+        </label>
       </div>
     </details>
   </header>
@@ -145,7 +155,10 @@
         <span id="song-current-path" class="song-current-path" title="">none selected</span>
         <span id="song-meta" class="song-meta" aria-live="polite"></span>
         <svg id="song-sparkline" class="song-sparkline" viewBox="0 0 200 28"
-             preserveAspectRatio="none" aria-hidden="true"></svg>
+             preserveAspectRatio="none" role="slider" tabindex="0"
+             aria-label="Song energy curve — click to seek"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+             title="Click anywhere to seek · Space to play/pause"></svg>
         <audio id="song-audio" class="song-audio hidden" controls preload="metadata"
                aria-label="Song preview player"></audio>
       </div>
@@ -235,6 +248,8 @@
       <div class="grid-bulk-actions">
         <button id="select-all" class="btn ghost" type="button">Select all</button>
         <button id="deselect-all" class="btn ghost" type="button">Deselect all</button>
+        <button id="shortcuts-btn" class="btn ghost kbd-hint" type="button"
+                title="Keyboard shortcuts: ←/→ navigate · Space play/pause · F favorite · X exclude · Drag cuts to reorder">? Keys</button>
       </div>
     </div>
 

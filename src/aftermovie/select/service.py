@@ -162,7 +162,7 @@ ALLOWED_RENDER_OVERRIDES = frozenset({
     "theme", "source_cap", "chronological", "preview", "no_stills",
     "still_duration", "titles", "title_text", "burst_window_s",
     "moments_per_source", "visual_dup_threshold", "strict_chronological",
-    "stabilize",
+    "stabilize", "no_tonemap", "start_at_drop",
 })
 
 # Audio file extensions the song picker accepts and `list_candidate_songs`
@@ -1264,13 +1264,14 @@ class SelectionService:
         if cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text())
-                if isinstance(cached, dict) and "duration_s" in cached and "sections" in cached:
+                if (isinstance(cached, dict) and "duration_s" in cached
+                        and "sections" in cached and "drop_start_s" in cached):
                     return cached
             except (OSError, json.JSONDecodeError):
                 pass  # fall through to re-analyze
 
         # Lazy import — librosa is heavy and shouldn't load until first call.
-        from aftermovie.score.song import analyze_song
+        from aftermovie.score.song import analyze_song, choose_drop_start
 
         analysis = analyze_song(p)
         energy = analysis.get("energy_per_s") or []
@@ -1279,6 +1280,7 @@ class SelectionService:
             "duration_s": float(analysis.get("duration_s") or 0.0),
             "tempo_bpm": float(analysis.get("tempo_bpm") or 0.0),
             "intro_end_s": float(analysis.get("intro_end_s") or 0.0),
+            "drop_start_s": float(choose_drop_start(analysis)),
             "energy_curve_samples": samples,
             "sections": list(analysis.get("sections") or []),
         }

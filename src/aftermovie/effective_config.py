@@ -67,6 +67,11 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "no_polish": False,
     "telemetry_hud": False,
     "telemetry_unit": "kmh",
+    "no_clean_audio": False,
+    "no_loudnorm_two_pass": False,
+    "no_trim_silence": False,
+    "no_phrase_snap": False,
+    "drop_punch": None,
 }
 
 
@@ -131,6 +136,11 @@ ENV_KEYS: dict[str, tuple[str, Any]] = {
     "no_polish":                ("AFTERMOVIE_NO_POLISH", _parse_bool),
     "telemetry_hud":            ("AFTERMOVIE_TELEMETRY_HUD", _parse_bool),
     "telemetry_unit":           ("AFTERMOVIE_TELEMETRY_UNIT", _parse_str),
+    "no_clean_audio":           ("AFTERMOVIE_NO_CLEAN_AUDIO", _parse_bool),
+    "no_loudnorm_two_pass":     ("AFTERMOVIE_NO_LOUDNORM_TWO_PASS", _parse_bool),
+    "no_trim_silence":          ("AFTERMOVIE_NO_TRIM_SILENCE", _parse_bool),
+    "no_phrase_snap":           ("AFTERMOVIE_NO_PHRASE_SNAP", _parse_bool),
+    "drop_punch":               ("AFTERMOVIE_DROP_PUNCH", _parse_bool),
 }
 
 
@@ -168,6 +178,11 @@ class EffectiveConfig:
     no_polish: bool = False
     telemetry_hud: bool = False
     telemetry_unit: str = "kmh"
+    no_clean_audio: bool = False
+    no_loudnorm_two_pass: bool = False
+    no_trim_silence: bool = False
+    no_phrase_snap: bool = False
+    drop_punch: bool | None = None
 
 
 def _read_env_file(path: Path | None) -> dict[str, str]:

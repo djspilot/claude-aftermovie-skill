@@ -164,6 +164,8 @@ ALLOWED_RENDER_OVERRIDES = frozenset({
     "moments_per_source", "visual_dup_threshold", "strict_chronological",
     "stabilize", "no_tonemap", "start_at_drop",
     "portrait_bg", "no_polish", "telemetry_hud", "telemetry_unit",
+    "no_clean_audio", "no_loudnorm_two_pass", "no_trim_silence",
+    "no_phrase_snap", "drop_punch",
 })
 
 # Audio file extensions the song picker accepts and `list_candidate_songs`

@@ -102,6 +102,11 @@ AFTERMOVIE_AUDIO_MIX=ducked           # music_only | ducked | clip_only
 AFTERMOVIE_MUSIC_DB=-9                # music level in dB (negative = quieter)
 AFTERMOVIE_CLIP_DB=-12                # clip-audio level when ducked/clip_only (closer to 0 = louder voices)
 AFTERMOVIE_AUDIO_INTEREST_THRESHOLD=0.35  # mute clip audio below this voice-band energy [0..1]; 0 = keep everything
+AFTERMOVIE_NO_CLEAN_AUDIO=false       # true = skip outdoor wind-rumble high-pass on clip audio
+AFTERMOVIE_NO_LOUDNORM_TWO_PASS=false # true = use fast single-pass loudnorm instead of 2-pass linear
+AFTERMOVIE_NO_TRIM_SILENCE=false      # true = keep dead leading silence at the head of songs
+AFTERMOVIE_NO_PHRASE_SNAP=false       # true = disable snapping explicit --max-length endings to downbeats
+# AFTERMOVIE_DROP_PUNCH=true          # blank = auto (on for punchy theme); true/false to override
 
 # ---- Edit feel (the Quik-style knobs) ----
 AFTERMOVIE_PACE=auto                  # fast | medium | slow | auto (energy-aware, Quik-style)

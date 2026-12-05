@@ -12,7 +12,6 @@ Three Seams under test:
 from __future__ import annotations
 
 import shutil
-import time
 from pathlib import Path
 
 import pytest
@@ -113,7 +112,7 @@ def test_progress_event_is_frozen_dataclass() -> None:
     assert e.fraction_in_stage == 0.25
     assert e.current_pid == 12345
 
-    with pytest.raises(Exception):
+    with pytest.raises(AttributeError):
         e.stage = "mux"  # type: ignore[misc]
 
 

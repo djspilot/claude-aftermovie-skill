@@ -1,21 +1,36 @@
-// Aftermovie clip-selection UI. Vanilla JS, no deps. Talks to /api/*.
+// Aftermovie clip-selection & plan-steering UI. Vanilla JS, no deps. Talks to /api/*.
 (() => {
   "use strict";
 
   const KIND_BADGE = { video: "V", still: "S", live_photo: "L" };
+  const SECTION_COLORS = {
+    intro: "rgba(154, 160, 170, 0.20)",
+    verse: "rgba(78, 161, 255, 0.16)",
+    build: "rgba(255, 212, 96, 0.25)",
+    drop: "rgba(255, 77, 94, 0.30)",
+    outro: "rgba(154, 160, 170, 0.18)",
+  };
 
-  /** @type {Array<{path:string,name:string,kind:string,thumb_url:string,selected:boolean}>} */
+  /** @type {Array<{path:string,name:string,kind:string,thumb_url:string,selected:boolean,captured_at:number|null,size_bytes:number|null}>} */
   let sources = [];
-  /** @type {Map<string,string>} path -> thumb_url, used to resolve thumbs for plan entries */
+  /** @type {Map<string,string>} path -> thumb_url */
   const sourceThumbByPath = new Map();
   /** @type {Set<string>} */
   const excluded = new Set();
   const themes = new Map();
+
   let saveTimer = null;
   let pollTimer = null;
   let currentJobId = null;
+  let currentJobRunning = false;
   let pollFailures = 0;
   let currentIsPreview = false;
+
+  let activeFilter = "all";
+  let searchQuery = "";
+  let currentPlan = null;
+  let inspectedEntryIdx = null;
+  let lastFocusedBeforeModal = null;
 
   const $ = (sel) => document.querySelector(sel);
 
@@ -23,6 +38,7 @@
     grid: $("#grid"),
     status: $("#status"),
     counter: $("#counter"),
+    toastContainer: $("#toast-container"),
     lengthMode: $("#length-mode"),
     lengthCustom: $("#length-custom"),
     lengthCustomSuffix: $("#length-custom-suffix"),
@@ -33,20 +49,26 @@
     audioMix: $("#audio-mix"),
     aspect: $("#aspect"),
     sourceCap: $("#source-cap"),
+    momentsPerSource: $("#moments-per-source"),
     speedRamp: $("#speed-ramp"),
     reframe: $("#reframe"),
     keepBursts: $("#keep-bursts"),
     visualDup: $("#visual-dup"),
     strictChrono: $("#strict-chrono"),
+    stabilize: $("#stabilize"),
     selectAll: $("#select-all"),
     deselectAll: $("#deselect-all"),
+    gridSearch: $("#grid-search"),
+    generatePlanBtn: $("#generate-plan-btn"),
     render: $("#render"),
     renderPreviewBtn: $("#render-preview-btn"),
     previewStatus: $("#preview-status"),
     previewBadge: $("#preview-badge"),
     previewMessage: $("#preview-message"),
     cacheIndicator: $("#cache-indicator"),
+    reopenModalBtn: $("#reopen-modal-btn"),
     modal: $("#modal"),
+    modalTitle: $("#modal-title"),
     modalState: $("#modal-state"),
     modalLog: $("#modal-log"),
     renderProgress: $("#render-progress"),
@@ -54,16 +76,26 @@
     renderEta: $("#render-eta"),
     renderCpu: $("#render-cpu"),
     modalResult: $("#modal-result"),
+    modalVideo: $("#modal-video"),
     modalPath: $("#modal-path"),
+    modalCancel: $("#modal-cancel"),
     modalClose: $("#modal-close"),
     copyPath: $("#copy-path"),
     revealLink: $("#reveal-link"),
+    promoteFinalBtn: $("#promote-final-btn"),
     template: $("#cell-template"),
     planPanel: $("#plan-panel"),
     planTimeline: $("#plan-timeline"),
     planEmpty: $("#plan-empty"),
     planMeta: $("#plan-meta"),
+    planPreviewBtn: $("#plan-preview-btn"),
+    planRenderBtn: $("#plan-render-btn"),
     planTileTemplate: $("#plan-tile-template"),
+    planInspector: $("#plan-inspector"),
+    inspectorTitle: $("#inspector-title"),
+    inspectorSubtitle: $("#inspector-subtitle"),
+    inspectorBody: $("#inspector-body"),
+    inspectorClose: $("#inspector-close"),
     importPanel: $("#import-panel"),
     importSince: $("#import-since"),
     importUntil: $("#import-until"),
@@ -83,6 +115,7 @@
     songCurrentPath: $("#song-current-path"),
     songMeta: $("#song-meta"),
     songSparkline: $("#song-sparkline"),
+    songAudio: $("#song-audio"),
     songFile: $("#song-file"),
     songPath: $("#song-path"),
     songUsePathBtn: $("#song-use-path-btn"),
@@ -90,12 +123,29 @@
     songRecents: $("#song-recents"),
   };
 
+  // -------- Toast helper (replaces blocking window.alert) --------
+  function toast(message, kind = "") {
+    if (!els.toastContainer) return;
+    const node = document.createElement("div");
+    node.className = `toast${kind ? " " + kind : ""}`;
+    node.textContent = message;
+    els.toastContainer.appendChild(node);
+    setTimeout(() => node.remove(), 4200);
+  }
+
   // -------- API helpers --------
   async function api(method, url, body) {
     const opts = { method, headers: { "Content-Type": "application/json" } };
     if (body !== undefined) opts.body = JSON.stringify(body);
     const res = await fetch(url, opts);
-    if (!res.ok) throw new Error(`${method} ${url} -> ${res.status}`);
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const j = await res.json();
+        detail = j.detail || j.error || "";
+      } catch {}
+      throw new Error(detail || `${method} ${url} -> ${res.status}`);
+    }
     return res.json();
   }
 
@@ -129,6 +179,7 @@
       });
       fillSelect(els.lut, [
         { value: "", label: "default" },
+        { value: "none", label: "none (no LUT)" },
         ...(opts.luts || []).map((l) => ({ value: l.name, label: l.name })),
       ]);
       themes.clear();
@@ -160,16 +211,28 @@
     els.status.classList.toggle("error", error);
   }
 
-  // -------- Rendering --------
+  // -------- Grid Rendering & Filtering --------
+  function matchesFilter(src) {
+    if (searchQuery && !src.name.toLowerCase().includes(searchQuery)) return false;
+    if (activeFilter === "all") return true;
+    if (activeFilter === "selected") return !excluded.has(src.path);
+    if (activeFilter === "favorited") return favorited.has(src.path);
+    if (activeFilter === "banned") return banned.has(src.path);
+    return src.kind === activeFilter;
+  }
+
   function renderGrid() {
     els.grid.replaceChildren();
     const frag = document.createDocumentFragment();
-    for (const s of sources) frag.appendChild(buildCell(s));
+    for (const s of sources) {
+      if (matchesFilter(s)) frag.appendChild(buildCell(s));
+    }
     els.grid.appendChild(frag);
   }
 
   function buildCell(src) {
     const node = els.template.content.firstElementChild.cloneNode(true);
+    const thumbWrap = node.querySelector(".thumb-wrap");
     const img = node.querySelector(".thumb");
     const badge = node.querySelector(".badge");
     const name = node.querySelector(".name");
@@ -187,17 +250,14 @@
     setCellSelected(node, isSelected);
     node.dataset.path = src.path;
 
-    node.addEventListener("click", () => toggle(node, src.path));
-    node.addEventListener("keydown", (e) => {
+    thumbWrap.addEventListener("click", () => toggle(node, src.path));
+    thumbWrap.addEventListener("keydown", (e) => {
       if (e.key === " " || e.key === "Enter") {
         e.preventDefault();
         toggle(node, src.path);
       }
     });
 
-    // Wire the favorite/ban buttons (defined in the preferences section
-    // below). stopPropagation so clicking a pref button doesn't also flip
-    // the cell's selection state via the cell-level click handler above.
     const favBtn = node.querySelector(".pref-fav");
     const banBtn = node.querySelector(".pref-ban");
     if (favBtn) {
@@ -218,7 +278,8 @@
 
   function setCellSelected(cell, isSelected) {
     cell.classList.toggle("selected", isSelected);
-    cell.setAttribute("aria-pressed", String(isSelected));
+    const wrap = cell.querySelector(".thumb-wrap");
+    if (wrap) wrap.setAttribute("aria-pressed", String(isSelected));
   }
 
   function toggle(cell, path) {
@@ -235,18 +296,30 @@
     els.counter.textContent = `${sel} of ${total} selected`;
   }
 
-  // -------- Selection persistence (debounced) --------
+  // -------- Selection persistence (debounced + flushable) --------
   function scheduleSave() {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveSelection, 500);
+    saveTimer = setTimeout(saveSelection, 400);
   }
 
   async function saveSelection() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     try {
       await api("POST", "/api/selection", { excluded: [...excluded] });
     } catch (err) {
       console.warn("Failed to persist selection:", err);
+      toast(`Could not save selection: ${err.message}`, "error");
     }
+  }
+
+  async function flushPendingSaves() {
+    const ops = [];
+    if (saveTimer) ops.push(saveSelection());
+    if (prefsSaveTimer) ops.push(savePreferences());
+    if (ops.length) await Promise.all(ops);
   }
 
   // -------- Bulk actions --------
@@ -264,16 +337,16 @@
     scheduleSave();
   }
 
-  // -------- Render flow --------
-  // Both buttons share this path; `isPreview=true` adds `preview: true` to the
-  // POST body which the server forwards to AutoOpts.preview (quarter-res, no
-  // LUT, no reframe). The preview status badge is surfaced while a preview
-  // job is in flight; the final-render status uses the existing modal only.
-  async function startRender(isPreview = false) {
-    const momentsSel = document.getElementById("moments-per-source");
-    const momentsPerSource = momentsSel
-      ? clampInt(momentsSel.value, 1, 8, 1)
-      : null;
+  // -------- Shared render payload builder --------
+  function buildRenderPayload(isPreview = false) {
+    const momentsPerSource = els.momentsPerSource
+      ? clampInt(els.momentsPerSource.value, 1, 8, 1)
+      : 1;
+    // Keep source_cap >= momentsPerSource so raising "Moments / source" isn't
+    // silently clamped back to 1 by a stale Reuse input.
+    const rawCap = clampInt(els.sourceCap.value, 1, 8, 1);
+    const effectiveCap = Math.max(rawCap, momentsPerSource);
+
     const body = compactPayload({
       excluded: [...excluded],
       max_length: resolveMaxLength(),
@@ -283,32 +356,97 @@
       transitions: els.transitions.value || null,
       audio_mix: els.audioMix.value || null,
       aspect: els.aspect.value || null,
-      source_cap: clampInt(els.sourceCap.value, 1, 5, 1),
+      source_cap: effectiveCap,
       moments_per_source: momentsPerSource,
       no_speed_ramp: !els.speedRamp.checked,
       no_reframe: !els.reframe.checked,
       burst_window_s: els.keepBursts.checked ? 0 : 3,
       visual_dup_threshold: clampInt(els.visualDup.value, 0, 64, 8),
       strict_chronological: els.strictChrono.checked || null,
+      stabilize: (els.stabilize && els.stabilize.checked) || null,
     });
-    if (isPreview) body.preview = true;
-    openModal();
-    setModalState("starting…");
-    appendLog(renderSummary(body));
-    els.render.disabled = true;
-    els.renderPreviewBtn.disabled = true;
-    currentIsPreview = isPreview;
-    showPreviewStatus(isPreview);
+    if (isPreview) Object.assign(body, { preview: true });
+    return body;
+  }
+
+  function setRenderButtonsDisabled(disabled) {
+    els.render.disabled = disabled;
+    els.renderPreviewBtn.disabled = disabled;
+    if (els.generatePlanBtn) els.generatePlanBtn.disabled = disabled;
+    if (els.planPreviewBtn) els.planPreviewBtn.disabled = disabled;
+    if (els.planRenderBtn) els.planRenderBtn.disabled = disabled;
+  }
+
+  // -------- Score-only Plan generation --------
+  async function generatePlan() {
+    if (!currentSongPath) {
+      toast("Pick a song first before generating a plan.", "error");
+      return;
+    }
+    await flushPendingSaves();
+    setRenderButtonsDisabled(true);
+    setStatus("Scoring clips and building Plan…");
     try {
-      const { job_id } = await api("POST", "/api/render", body);
+      const body = buildRenderPayload(false);
+      const res = await api("POST", "/api/plan/generate", body);
+      setStatus("", true);
+      if (res && res.plan) {
+        const entries = extractPlanEntries(res.plan);
+        renderPlanTimeline(entries, res.plan);
+        toast(
+          `Plan ready: ${entries.length} entries${res.cache_hit ? " (cached analysis)" : ""}.`,
+          "ok",
+        );
+      } else {
+        await loadPlan();
+      }
+    } catch (err) {
+      setStatus("", true);
+      toast(`Plan generation failed: ${err.message}`, "error");
+    } finally {
+      setRenderButtonsDisabled(currentJobRunning);
+    }
+  }
+
+  // -------- Render flow --------
+  async function startRender(isPreview = false) {
+    if (!currentSongPath) {
+      toast("Pick a song first before rendering.", "error");
+      return;
+    }
+    await flushPendingSaves();
+    const body = buildRenderPayload(isPreview);
+    await launchRenderJob("/api/render", body, isPreview, renderSummary(body));
+  }
+
+  async function renderCurrentPlan(isPreview = false) {
+    if (!currentPlan) {
+      toast("Generate a plan first.", "error");
+      return;
+    }
+    const label = `POST /api/render-plan  ${isPreview ? "preview=true" : "final"}  entries=${extractPlanEntries(currentPlan).length}`;
+    await launchRenderJob("/api/render-plan", { preview: !!isPreview }, isPreview, label);
+  }
+
+  async function launchRenderJob(endpoint, body, isPreview, summaryLine) {
+    openModal(isPreview);
+    setModalState("starting…");
+    appendLog(summaryLine);
+    currentJobRunning = true;
+    setRenderButtonsDisabled(true);
+    currentIsPreview = isPreview;
+    showPreviewStatus(isPreview, true);
+    try {
+      const { job_id } = await api("POST", endpoint, body);
       currentJobId = job_id;
       pollFailures = 0;
       appendLog(`job_id = ${job_id}`);
+      if (els.modalCancel) els.modalCancel.classList.remove("hidden");
       pollStatus();
     } catch (err) {
       setModalState(`error: ${err.message}`, "error");
-      els.render.disabled = false;
-      els.renderPreviewBtn.disabled = false;
+      currentJobRunning = false;
+      setRenderButtonsDisabled(false);
       hidePreviewStatus();
     }
   }
@@ -317,21 +455,37 @@
     return startRender(true);
   }
 
-  function showPreviewStatus(isPreview) {
-    if (!isPreview) {
+  async function cancelActiveRender() {
+    if (!currentJobId || !currentJobRunning) return;
+    try {
+      await api("POST", `/api/cancel/${encodeURIComponent(currentJobId)}`, {});
+      setModalState("cancelling…");
+      toast("Cancellation requested…");
+    } catch (err) {
+      toast(`Cancel failed: ${err.message}`, "error");
+    }
+  }
+
+  function showPreviewStatus(isPreview, running = false) {
+    if (!isPreview && !running) {
       hidePreviewStatus();
       return;
     }
     els.previewStatus.classList.remove("hidden");
-    els.previewMessage.textContent =
-      "Preview render: quarter-res, no LUT — fast iteration.";
-    // The cache indicator stays hidden until /api/status/<job> reports it.
+    els.previewBadge.textContent = isPreview ? "Preview" : "Render";
+    els.previewMessage.textContent = isPreview
+      ? "Preview render: quarter-res, no LUT — fast iteration."
+      : "Final render in progress…";
+    if (els.reopenModalBtn) {
+      els.reopenModalBtn.classList.toggle("hidden", !running);
+    }
     els.cacheIndicator.classList.add("hidden");
   }
 
   function hidePreviewStatus() {
     els.previewStatus.classList.add("hidden");
     els.cacheIndicator.classList.add("hidden");
+    if (els.reopenModalBtn) els.reopenModalBtn.classList.add("hidden");
   }
 
   function clampInt(v, min, max, dflt) {
@@ -340,28 +494,23 @@
     return Math.max(min, Math.min(max, n));
   }
 
-  // Translate the length dropdown + custom input into the `max_length` payload
-  // field that the planner consumes. `full` yields null so `compactPayload`
-  // drops the key, and the backend's `cfg.max_length is None` path picks the
-  // full Song duration (Phase C1).
   function resolveMaxLength() {
     const mode = (els.lengthMode && els.lengthMode.value) || "full";
     if (mode === "full") return null;
     if (mode === "custom") {
       return clampInt(els.lengthCustom && els.lengthCustom.value, 10, 600, 90);
     }
-    // Preset second-counts ("90", "60", "30") come through as numeric strings.
     const n = parseInt(mode, 10);
     return Number.isFinite(n) ? n : null;
   }
 
-  // Reveal the numeric input + suffix only when the user picks "Custom…".
   function syncLengthCustomVisibility() {
     const isCustom = els.lengthMode && els.lengthMode.value === "custom";
     if (els.lengthCustom) els.lengthCustom.classList.toggle("hidden", !isCustom);
     if (els.lengthCustomSuffix) {
       els.lengthCustomSuffix.classList.toggle("hidden", !isCustom);
     }
+    if (lastSongInfo) renderSparkline(lastSongInfo);
   }
 
   function compactPayload(body) {
@@ -371,7 +520,7 @@
   function renderSummary(body) {
     const lengthLabel = body.max_length == null ? "full song" : `${body.max_length}s`;
     const bits = [
-      `excluded=${body.excluded.length}`,
+      `excluded=${(body.excluded || []).length}`,
       `length=${lengthLabel}`,
       `pace=${body.pace}`,
       `lut=${body.lut || "default"}`,
@@ -380,8 +529,12 @@
       `audio=${body.audio_mix}`,
       `aspect=${body.aspect}`,
       `reuse=${body.source_cap}`,
+      `moments=${body.moments_per_source || 1}`,
+      `vdup=${body.visual_dup_threshold ?? 8}`,
       `nearby=${body.burst_window_s === 0 ? "keep" : "filter"}`,
     ];
+    if (body.strict_chronological) bits.push("strict_chrono");
+    if (body.stabilize) bits.push("stabilize");
     if (body.no_speed_ramp) bits.push("no_speed_ramp");
     if (body.no_reframe) bits.push("no_reframe");
     if (body.preview) bits.push("preview");
@@ -406,30 +559,33 @@
         return r.json();
       });
       pollFailures = 0;
-      setModalState(s.state, s.state === "done" ? "done" : s.state === "error" ? "error" : "");
+      const stateCls = s.state === "done" ? "done" : (s.state === "error" || s.state === "cancelled") ? "error" : "";
+      setModalState(s.state, stateCls);
       if (s.log_tail) replaceLog(s.log_tail);
-      // Cache-hit indicator is defensive: only lights up if the field is
-      // present and truthy. Issue #1 may or may not add it — silently no-op
-      // until it lands.
-      if (currentIsPreview && s && s.cache_hit) {
+      if (s && s.cache_hit) {
         els.cacheIndicator.classList.remove("hidden");
       }
       updateRenderProgress(s);
       if (s.state === "done") {
         finalizeProgressBar();
-        showResult(s.output_path || "");
-        els.render.disabled = false;
-        els.renderPreviewBtn.disabled = false;
-        loadPlan();
-        return;
-      }
-      if (s.state === "error") {
-        els.render.disabled = false;
-        els.renderPreviewBtn.disabled = false;
+        currentJobRunning = false;
+        if (els.modalCancel) els.modalCancel.classList.add("hidden");
+        showResult(s.output_path || "", currentJobId, !!s.is_preview);
+        setRenderButtonsDisabled(false);
         hidePreviewStatus();
+        loadPlan();
+        toast(s.is_preview ? "Preview ready!" : "Final aftermovie rendered!", "ok");
         return;
       }
-      pollTimer = setTimeout(pollStatus, 1500);
+      if (s.state === "error" || s.state === "cancelled") {
+        currentJobRunning = false;
+        if (els.modalCancel) els.modalCancel.classList.add("hidden");
+        setRenderButtonsDisabled(false);
+        hidePreviewStatus();
+        if (s.state === "cancelled") toast("Render cancelled.");
+        return;
+      }
+      pollTimer = setTimeout(pollStatus, 1000);
     } catch (err) {
       pollFailures += 1;
       if (pollFailures === 1 || pollFailures % 5 === 0) {
@@ -438,13 +594,13 @@
       setModalState(`server disconnected; retrying (${pollFailures})`, "error");
       if (pollFailures >= 10) {
         appendLog("status polling stopped. Reopen the current GUI URL and start the render again.");
-        els.render.disabled = false;
-        els.renderPreviewBtn.disabled = false;
+        currentJobRunning = false;
+        setRenderButtonsDisabled(false);
         hidePreviewStatus();
         currentJobId = null;
         return;
       }
-      pollTimer = setTimeout(pollStatus, 2500);
+      pollTimer = setTimeout(pollStatus, 2000);
     }
   }
 
@@ -461,8 +617,6 @@
     els.modalState.className = `modal-state${cls ? " " + cls : ""}`;
   }
 
-  // Per-stage labels — keep the codebase's terminology (prerender Entry,
-  // assemble, mux) instead of generic "encoding / muxing".
   const STAGE_LABELS = {
     "": "idle",
     analyze: "Analyzing source folder",
@@ -472,6 +626,7 @@
     mux: "Muxing audio",
     done: "Done",
     error: "Error",
+    cancelled: "Cancelled",
   };
 
   function formatEta(seconds) {
@@ -492,7 +647,7 @@
       label = `${stageBase} ${s.stage_index} of ${s.stage_total}`;
     }
     els.renderStageLabel.textContent = `${label}  ·  ${pct.toFixed(1)}%`;
-    els.renderEta.textContent = formatEta(s.eta_s);
+    els.renderEta.textContent = pct >= 5 ? formatEta(s.eta_s) : "";
     if (typeof s.cpu_seconds_used === "number" && s.cpu_seconds_used > 0) {
       els.renderCpu.textContent = `CPU ${s.cpu_seconds_used.toFixed(1)}s`;
     } else {
@@ -513,23 +668,49 @@
     els.renderEta.textContent = "";
   }
 
-  function openModal() {
+  function openModal(isPreview = false) {
+    lastFocusedBeforeModal = document.activeElement;
+    if (els.modalTitle) {
+      els.modalTitle.textContent = isPreview ? "Rendering Preview…" : "Rendering Final…";
+    }
     els.modal.classList.remove("hidden");
     els.modalResult.classList.add("hidden");
+    if (els.modalVideo) {
+      els.modalVideo.pause();
+      els.modalVideo.removeAttribute("src");
+      els.modalVideo.classList.add("hidden");
+    }
+    if (els.promoteFinalBtn) els.promoteFinalBtn.classList.add("hidden");
     els.modalLog.textContent = "";
     resetRenderProgress();
-  }
-  function closeModal() {
-    els.modal.classList.add("hidden");
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = null;
+    els.modalClose.focus();
   }
 
-  function showResult(outputPath) {
+  function closeModal() {
+    els.modal.classList.add("hidden");
+    if (els.modalVideo) els.modalVideo.pause();
+    // Do NOT kill polling when a job is still running — keep tracking in the
+    // background so buttons re-enable on completion and the user can reopen.
+    if (!currentJobRunning && pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+      lastFocusedBeforeModal.focus();
+    }
+  }
+
+  function showResult(outputPath, jobId, isPreview) {
     if (!outputPath) return;
     els.modalPath.textContent = outputPath;
-    // file:// link gives Finder a hint; browsers won't run shell open but it's the best portable handle.
-    els.revealLink.href = `file://${outputPath}`;
+    els.revealLink.href = `file://${encodeURI(outputPath)}`;
+    if (els.modalVideo && jobId) {
+      els.modalVideo.src = `/api/media/output/${encodeURIComponent(jobId)}?t=${Date.now()}`;
+      els.modalVideo.classList.remove("hidden");
+    }
+    if (els.promoteFinalBtn) {
+      els.promoteFinalBtn.classList.toggle("hidden", !isPreview);
+    }
     els.modalResult.classList.remove("hidden");
   }
 
@@ -545,17 +726,10 @@
     }
   }
 
-  // -------- Plan timeline (read-only) --------
-  // Loads the most recent Plan from /api/plan and renders one tile per Entry.
-  // The endpoint may not exist yet (404) or may return an empty plan; in either
-  // case we hide the panel with a soft message instead of failing loudly.
+  // -------- Editable Plan timeline + "Why this won?" Inspector --------
   async function loadPlan() {
     try {
       const res = await fetch("/api/plan", { headers: { "Accept": "application/json" } });
-      if (res.status === 404) {
-        showPlanEmpty();
-        return;
-      }
       if (!res.ok) {
         showPlanEmpty();
         return;
@@ -581,18 +755,28 @@
   }
 
   function showPlanEmpty() {
+    currentPlan = null;
+    inspectedEntryIdx = null;
     els.planPanel.classList.remove("hidden");
     els.planTimeline.replaceChildren();
     els.planEmpty.classList.remove("hidden");
     els.planMeta.textContent = "";
+    if (els.planInspector) els.planInspector.classList.add("hidden");
+    if (els.planPreviewBtn) els.planPreviewBtn.classList.add("hidden");
+    if (els.planRenderBtn) els.planRenderBtn.classList.add("hidden");
   }
 
   function renderPlanTimeline(entries, plan) {
+    currentPlan = plan || { entries };
     els.planPanel.classList.remove("hidden");
     els.planEmpty.classList.add("hidden");
+    if (els.planPreviewBtn) els.planPreviewBtn.classList.remove("hidden");
+    if (els.planRenderBtn) els.planRenderBtn.classList.remove("hidden");
     els.planTimeline.replaceChildren();
     const frag = document.createDocumentFragment();
-    for (const entry of entries) frag.appendChild(buildPlanTile(entry));
+    entries.forEach((entry, idx) => {
+      frag.appendChild(buildPlanTile(entry, idx, entries.length));
+    });
     els.planTimeline.appendChild(frag);
     const totalDur = entries.reduce(
       (sum, e) => sum + (Number(e.out_duration_s) || (Number(e.end_s) - Number(e.start_s)) || 0),
@@ -602,23 +786,35 @@
     if (totalDur > 0) bits.push(`${totalDur.toFixed(1)}s total`);
     if (plan && plan.target_length_s) bits.push(`target ${Number(plan.target_length_s).toFixed(0)}s`);
     els.planMeta.textContent = bits.join(" · ");
+
+    if (inspectedEntryIdx != null && inspectedEntryIdx < entries.length) {
+      openPlanInspector(inspectedEntryIdx);
+    } else if (els.planInspector) {
+      inspectedEntryIdx = null;
+      els.planInspector.classList.add("hidden");
+    }
   }
 
-  function buildPlanTile(entry) {
+  function buildPlanTile(entry, idx = 0, total = 1) {
     const node = els.planTileTemplate.content.firstElementChild.cloneNode(true);
     const img = node.querySelector(".plan-thumb");
     const transitionBadge = node.querySelector(".plan-transition");
+    const speedBadge = node.querySelector(".plan-speed");
     const durationEl = node.querySelector(".plan-duration");
+    const scorePill = node.querySelector(".plan-score-pill");
     const nameEl = node.querySelector(".plan-name");
     const reasonsEl = node.querySelector(".plan-reasons");
     const audioEl = node.querySelector(".plan-audio");
     const audioBar = node.querySelector(".plan-audio-bar");
 
-    // Thumbnail — reuse the source's /thumbs/<key>.jpg when we know it.
-    // The plan may include its own `thumb_url`; otherwise look up by source
-    // path in the map we built from /api/sources. Fall back to a placeholder.
-    const thumbUrl = entry.thumb_url || sourceThumbByPath.get(entry.source) || "";
-    const baseName = basename(entry.source || "");
+    // Resolve original still path first so photos show real thumbnails + names.
+    const displayPath = entry.origin_still || entry.source || "";
+    const thumbUrl =
+      entry.thumb_url
+      || sourceThumbByPath.get(displayPath)
+      || sourceThumbByPath.get(entry.source)
+      || "";
+    const baseName = basename(displayPath);
     if (thumbUrl) {
       img.src = thumbUrl;
       img.alt = baseName;
@@ -628,17 +824,28 @@
       img.alt = "no thumbnail";
     }
 
-    // Filename + tooltip with full source path.
     nameEl.textContent = baseName;
-    nameEl.title = entry.source || "";
+    nameEl.title = displayPath;
 
-    // Entry duration — prefer out_duration_s, fall back to end_s - start_s.
     const dur = Number(entry.out_duration_s);
     const computed = Number(entry.end_s) - Number(entry.start_s);
     const shown = Number.isFinite(dur) && dur > 0 ? dur : (Number.isFinite(computed) ? computed : 0);
     durationEl.textContent = `${shown.toFixed(1)}s`;
 
-    // Transition kind badge (only if transition_in is present).
+    if (scorePill && Number.isFinite(Number(entry.score))) {
+      scorePill.textContent = `★ ${Number(entry.score).toFixed(1)}`;
+      scorePill.classList.remove("hidden");
+    }
+
+    const s0 = Number(entry.speed_start ?? entry.speed ?? 1);
+    const s1 = Number(entry.speed_end ?? entry.speed ?? 1);
+    if (speedBadge && (Math.abs(s0 - 1) > 0.05 || Math.abs(s1 - 1) > 0.05)) {
+      speedBadge.textContent = Math.abs(s0 - s1) > 0.05
+        ? `${s0.toFixed(1)}×→${s1.toFixed(1)}×`
+        : `${s0.toFixed(1)}×`;
+      speedBadge.classList.remove("hidden");
+    }
+
     const t = entry.transition_in;
     if (t && typeof t === "object" && t.kind) {
       const kind = String(t.kind);
@@ -647,7 +854,6 @@
       transitionBadge.classList.add(`kind-${kind}`);
     }
 
-    // Score reason pills.
     if (Array.isArray(entry.reasons)) {
       for (const reason of entry.reasons) {
         const pill = document.createElement("span");
@@ -657,7 +863,6 @@
       }
     }
 
-    // Audio interest bar (0..1).
     if (entry.audio_interest != null && Number.isFinite(Number(entry.audio_interest))) {
       const pct = Math.max(0, Math.min(1, Number(entry.audio_interest))) * 100;
       audioBar.style.width = `${pct.toFixed(0)}%`;
@@ -665,7 +870,148 @@
       audioEl.setAttribute("title", `audio interest ${Number(entry.audio_interest).toFixed(2)}`);
     }
 
+    if (entry.pinned) node.classList.add("is-pinned");
+    if (inspectedEntryIdx === idx) node.classList.add("is-inspected");
+    node.dataset.index = String(idx);
+
+    node.addEventListener("click", () => openPlanInspector(idx));
+
+    const leftBtn = node.querySelector(".plan-move-left");
+    const rightBtn = node.querySelector(".plan-move-right");
+    const pinBtn = node.querySelector(".plan-pin");
+    const removeBtn = node.querySelector(".plan-remove");
+    if (leftBtn) {
+      leftBtn.disabled = idx <= 0;
+      leftBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editPlan([{ op: "reorder", from_index: idx, to_index: idx - 1 }], idx - 1);
+      });
+    }
+    if (rightBtn) {
+      rightBtn.disabled = idx >= total - 1;
+      rightBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editPlan([{ op: "reorder", from_index: idx, to_index: idx + 1 }], idx + 1);
+      });
+    }
+    if (pinBtn) {
+      if (entry.pinned) pinBtn.classList.add("active");
+      pinBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editPlan([{ op: "pin_toggle", index: idx }], idx);
+      });
+    }
+    if (removeBtn) {
+      removeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editPlan([{ op: "remove_entry", index: idx }], null);
+      });
+    }
+
     return node;
+  }
+
+  async function editPlan(ops, nextInspectIdx = inspectedEntryIdx) {
+    try {
+      const updated = await api("POST", "/api/plan/edit", { ops });
+      inspectedEntryIdx = nextInspectIdx;
+      const entries = extractPlanEntries(updated);
+      if (!entries.length) showPlanEmpty();
+      else renderPlanTimeline(entries, updated);
+    } catch (err) {
+      toast(`Could not edit plan: ${err.message}`, "error");
+    }
+  }
+
+  function openPlanInspector(idx) {
+    if (!currentPlan || !els.planInspector) return;
+    const entries = extractPlanEntries(currentPlan);
+    const entry = entries[idx];
+    if (!entry) return;
+    inspectedEntryIdx = idx;
+
+    for (const tile of els.planTimeline.children) {
+      tile.classList.toggle("is-inspected", Number(tile.dataset.index) === idx);
+    }
+
+    const displayPath = entry.origin_still || entry.source || "";
+    els.inspectorTitle.textContent = `#${idx + 1} · ${basename(displayPath)}`;
+    els.inspectorSubtitle.textContent =
+      `score ${Number(entry.score || 0).toFixed(2)} · `
+      + `source ${Number(entry.start_s || 0).toFixed(1)}s–${Number(entry.end_s || 0).toFixed(1)}s · `
+      + `slot ${Number(entry.out_duration_s || 0).toFixed(2)}s`;
+
+    els.inspectorBody.replaceChildren();
+
+    // Left column: score component bars ("Why this won?")
+    const barsCol = document.createElement("div");
+    barsCol.className = "inspector-bars";
+    const comps = entry.components && typeof entry.components === "object" ? entry.components : {};
+    const compPairs = Object.entries(comps).sort((a, b) => Math.abs(Number(b[1])) - Math.abs(Number(a[1])));
+    const maxAbs = Math.max(1.0, ...compPairs.map(([, v]) => Math.abs(Number(v) || 0)));
+    if (compPairs.length) {
+      for (const [k, rawVal] of compPairs) {
+        const val = Number(rawVal) || 0;
+        const row = document.createElement("div");
+        row.className = "inspector-bar-row";
+        const lbl = document.createElement("span");
+        lbl.textContent = k;
+        const track = document.createElement("div");
+        track.className = "inspector-bar-track";
+        const fill = document.createElement("div");
+        fill.className = `inspector-bar-fill${val < 0 ? " neg" : ""}`;
+        fill.style.width = `${Math.min(100, (Math.abs(val) / maxAbs) * 100).toFixed(1)}%`;
+        track.appendChild(fill);
+        const num = document.createElement("span");
+        num.textContent = `${val >= 0 ? "+" : ""}${val.toFixed(2)}`;
+        row.append(lbl, track, num);
+        barsCol.appendChild(row);
+      }
+    } else {
+      const none = document.createElement("span");
+      none.className = "inspector-subtitle";
+      none.textContent = "No component breakdown recorded for this entry.";
+      barsCol.appendChild(none);
+    }
+
+    // Right column: timing, transition picker & metadata
+    const metaCol = document.createElement("div");
+    metaCol.className = "inspector-meta-list";
+    const addMeta = (k, v) => {
+      const line = document.createElement("div");
+      const strong = document.createElement("strong");
+      strong.textContent = `${k}: `;
+      line.append(strong, document.createTextNode(v));
+      metaCol.appendChild(line);
+    };
+    addMeta("Beat anchor", `${Number(entry.beat_time_s || 0).toFixed(2)}s`);
+    addMeta("Speed", `${Number(entry.speed_start ?? entry.speed ?? 1).toFixed(2)}× → ${Number(entry.speed_end ?? entry.speed ?? 1).toFixed(2)}×`);
+    addMeta("Audio interest", `${Number(entry.audio_interest || 0).toFixed(2)}`);
+    if (entry.luma_offset) addMeta("Luma nudge", `${Number(entry.luma_offset) >= 0 ? "+" : ""}${Number(entry.luma_offset).toFixed(3)}`);
+    if (entry.stabilize) addMeta("Stabilize", "deshake active");
+
+    if (idx > 0) {
+      const trRow = document.createElement("label");
+      trRow.className = "ctrl";
+      const sp = document.createElement("span");
+      sp.textContent = "Transition in";
+      const sel = document.createElement("select");
+      for (const optVal of ["cut", "crossfade", "whip"]) {
+        const o = document.createElement("option");
+        o.value = optVal;
+        o.textContent = optVal;
+        sel.appendChild(o);
+      }
+      sel.value = (entry.transition_in && entry.transition_in.kind) || "cut";
+      sel.addEventListener("change", () => {
+        editPlan([{ op: "set_transition", index: idx, kind: sel.value }], idx);
+      });
+      trRow.append(sp, sel);
+      metaCol.appendChild(trRow);
+    }
+
+    els.inspectorBody.append(barsCol, metaCol);
+    els.planInspector.classList.remove("hidden");
   }
 
   function basename(p) {
@@ -675,16 +1021,8 @@
   }
 
   // -------- Preferences (favorite / ban) --------
-  // Per-folder preferences sidecar (.aftermovie-preferences.json). Persisted
-  // through POST /api/preferences (debounced) and hydrated on load through
-  // GET /api/preferences. Favoriting a clip boosts every Candidate from it
-  // by +2.0 in the scorer; banning a clip drops it from the candidate pool
-  // entirely. Both controls are independent of the selection toggle.
-  /** @type {Set<string>} */
   const favorited = new Set();
-  /** @type {Set<string>} */
   const banned = new Set();
-  /** @type {string[]} reserved — pinning isn't wired through the scorer yet */
   let pinnedEntries = [];
   let prefsSaveTimer = null;
 
@@ -699,8 +1037,6 @@
       for (const p of data.favorited || []) favorited.add(p);
       for (const p of data.banned || []) banned.add(p);
       pinnedEntries = Array.isArray(data.pinned_entries) ? data.pinned_entries : [];
-      // Re-apply classes to whatever cells already exist (loadSources may
-      // have raced ahead). Cheap: handful of attribute writes per cell.
       for (const cell of els.grid.children) {
         const p = cell.dataset.path;
         if (p) applyPreferenceClasses(cell, p);
@@ -717,8 +1053,6 @@
       target.delete(path);
     } else {
       target.add(path);
-      // Favorite and ban are mutually exclusive — toggling one clears the
-      // other so the visual state can't say "favorite AND banned".
       other.delete(path);
     }
     applyPreferenceClasses(cell, path);
@@ -742,6 +1076,10 @@
   }
 
   async function savePreferences() {
+    if (prefsSaveTimer) {
+      clearTimeout(prefsSaveTimer);
+      prefsSaveTimer = null;
+    }
     try {
       await api("POST", "/api/preferences", {
         favorited: [...favorited],
@@ -750,27 +1088,20 @@
       });
     } catch (err) {
       console.warn("Failed to persist preferences:", err);
+      toast(`Could not save preferences: ${err.message}`, "error");
     }
   }
 
   // -------- Import from devices --------
-  // Talks to a parallel agent's backend (aftermovie.import_sources via
-  // SelectionService). On boot, GET /api/import-sources populates the
-  // checkbox list. POST /api/import kicks a job; we then poll
-  // /api/import-status/<job_id> every ~750ms until state ∈ {done, error}.
-  // Robustness rules:
-  //   - /api/import-sources 404 → hide the panel silently (backend not deployed).
-  //   - poll network failure → stop polling, show error message.
-  /** @type {Array<{name:string,label:string,available:boolean}>} */
   let importSources = [];
   let importJobId = null;
   let importPollTimer = null;
+  let importWasDryRun = false;
 
   async function loadImportSources() {
     try {
       const res = await fetch("/api/import-sources");
       if (res.status === 404) {
-        // Backend not deployed yet — panel stays hidden.
         els.importPanel.classList.add("hidden");
         return;
       }
@@ -787,7 +1118,6 @@
   }
 
   function seedImportDates() {
-    // Default window: today minus 7 days → today (YYYY-MM-DD, local).
     const today = new Date();
     const past = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
     if (!els.importSince.value) els.importSince.value = toDateInput(past);
@@ -848,9 +1178,14 @@
   async function startImport(dryRun = false) {
     const selected = getCheckedImportSources();
     if (!selected.length) return;
+    if (!els.importSince.value || !els.importUntil.value) {
+      toast("Both Since and Until dates are required.", "error");
+      return;
+    }
+    importWasDryRun = !!dryRun;
     const body = {
-      since: els.importSince.value || null,
-      until: els.importUntil.value || null,
+      since: els.importSince.value,
+      until: els.importUntil.value,
       sources: selected,
       dest_parent: null,
       dry_run: !!dryRun,
@@ -888,7 +1223,6 @@
       }
       importPollTimer = setTimeout(pollImportStatus, 750);
     } catch (err) {
-      // Network failure → stop polling, show error.
       setImportState("error", "error");
       showImportError(`status poll failed: ${err.message}`);
       importJobId = null;
@@ -905,8 +1239,9 @@
     const total = Number(s.total) || 0;
     const skipped = Number(s.skipped) || 0;
     const failed = Number(s.failed) || 0;
-    els.importProgress.textContent =
-      `(${copied} / ${total} copied, ${skipped} skipped, ${failed} failed)`;
+    els.importProgress.textContent = importWasDryRun
+      ? `(${total} item(s) found — dry run, nothing copied)`
+      : `(${copied} / ${total} copied, ${skipped} skipped, ${failed} failed)`;
 
     const tail = typeof s.log_tail === "string" ? s.log_tail : "";
     if (state === "error") {
@@ -920,7 +1255,7 @@
 
     if (state === "done") {
       const dest = s.dest_folder || els.importDest.textContent || "";
-      showImportSuccess(dest);
+      showImportSuccess(dest, importWasDryRun);
     } else {
       els.importSuccess.classList.add("hidden");
     }
@@ -943,26 +1278,17 @@
     els.importSuccess.classList.add("hidden");
   }
 
-  function showImportSuccess(destFolder) {
-    els.importSuccessMsg.textContent = "Imported to:";
+  function showImportSuccess(destFolder, dryRun = false) {
+    els.importSuccessMsg.textContent = dryRun ? "Dry-run target:" : "Imported to:";
     els.importDest.textContent = destFolder || "";
-    // Hook for a future agent: navigates the GUI to the new folder via the
-    // ?clips=<path> query param. The receiving handler isn't wired yet; this
-    // just exposes the link.
-    if (destFolder) {
-      els.importUseFolder.href = `?clips=${encodeURIComponent(destFolder)}`;
-      els.importUseFolder.addEventListener("click", onUseFolderClick, { once: true });
+    if (els.importUseFolder) {
+      els.importUseFolder.classList.toggle("hidden", dryRun || !destFolder);
+      if (destFolder) {
+        els.importUseFolder.href = `?clips=${encodeURIComponent(destFolder)}`;
+      }
     }
     els.importSuccess.classList.remove("hidden");
     els.importError.classList.add("hidden");
-  }
-
-  function onUseFolderClick(e) {
-    e.preventDefault();
-    const dest = els.importDest.textContent || "";
-    if (dest) {
-      window.location = `?clips=${encodeURIComponent(dest)}`;
-    }
   }
 
   function resetImportStatus() {
@@ -975,19 +1301,10 @@
     importPollTimer = null;
   }
 
-  // -------- Song picker (D1-D4) --------
-  // Per-server song selection, surviving server restart via
-  // ~/.aftermovie/recent-songs.json. Three pick mechanisms:
-  //   1. HTML5 file picker → POST /api/upload-song (multipart). The server
-  //      copies the file into ~/.skills-data/aftermovie/songs/<sha1>.<ext>
-  //      and returns the canonical path the renderer uses. Browsers don't
-  //      expose absolute paths from <input type=file>, hence the copy-through.
-  //   2. Paste an absolute path → POST /api/set-song-path (JSON). Cheap;
-  //      no file movement, just validation + activation.
-  //   3. Click a candidate / recent chip → same as (2).
-  // On success we refresh the path display, recents list, and lazily fetch
-  // /api/song-info for tempo + sparkline.
+  // -------- Song picker (D1-D4) + Section-colored Energy Curve + Audio --------
   let currentSongPath = "";
+  let lastSongInfo = null;
+  let songInfoReqSeq = 0;
 
   async function loadCurrentSong() {
     try {
@@ -996,6 +1313,7 @@
         return r.json();
       });
       renderCurrentSong(data);
+      refreshSongChipActiveState();
       if (data && data.path) {
         loadSongInfo(data.path).catch(() => {});
       }
@@ -1007,20 +1325,39 @@
   function renderCurrentSong(data) {
     const path = data && data.path ? String(data.path) : "";
     currentSongPath = path;
+    lastSongInfo = null;
     if (path) {
       els.songCurrentPath.textContent = (data && data.name) || basename(path);
       els.songCurrentPath.title = path;
+      if (els.songAudio) {
+        els.songAudio.src = `/api/media/song?v=${encodeURIComponent(path)}`;
+        els.songAudio.classList.remove("hidden");
+      }
     } else {
       els.songCurrentPath.textContent = "none selected";
       els.songCurrentPath.title = "";
+      if (els.songAudio) {
+        els.songAudio.pause();
+        els.songAudio.removeAttribute("src");
+        els.songAudio.classList.add("hidden");
+      }
     }
     if (data && (data.duration_s || data.tempo_bpm)) {
       els.songMeta.textContent = formatSongMeta(data);
     } else {
-      els.songMeta.textContent = "";
+      els.songMeta.textContent = path ? "Analyzing tempo & sections…" : "";
     }
-    // Clear the sparkline until /api/song-info fills it in.
     els.songSparkline.replaceChildren();
+    refreshSongChipActiveState();
+  }
+
+  function refreshSongChipActiveState() {
+    for (const container of [els.songCandidates, els.songRecents]) {
+      if (!container) continue;
+      for (const chip of container.querySelectorAll(".song-chip")) {
+        chip.classList.toggle("active", Boolean(currentSongPath && chip.title === currentSongPath));
+      }
+    }
   }
 
   function formatSongMeta(info) {
@@ -1039,37 +1376,85 @@
   }
 
   async function loadSongInfo(path) {
+    const seq = ++songInfoReqSeq;
     try {
       const info = await fetch(`/api/song-info?path=${encodeURIComponent(path)}`)
         .then((r) => {
           if (!r.ok) throw new Error(`GET /api/song-info -> ${r.status}`);
           return r.json();
         });
+      // Ignore stale responses if the user switched songs while librosa was running.
+      if (seq !== songInfoReqSeq || path !== currentSongPath) return;
+      lastSongInfo = info;
       els.songMeta.textContent = formatSongMeta(info);
-      renderSparkline(info.energy_curve_samples || []);
+      renderSparkline(info);
     } catch (err) {
+      if (seq !== songInfoReqSeq) return;
       console.warn("Failed to load song info:", err);
+      els.songMeta.textContent = "";
     }
   }
 
-  function renderSparkline(samples) {
+  function renderSparkline(infoOrSamples) {
     els.songSparkline.replaceChildren();
-    if (!samples || !samples.length) return;
-    const n = samples.length;
-    const w = 100;
-    const h = 20;
-    const stride = n > 1 ? w / (n - 1) : w;
-    const points = samples
-      .map((v, i) => `${(i * stride).toFixed(2)},${(h - Math.max(0, Math.min(1, Number(v) || 0)) * h).toFixed(2)}`)
-      .join(" ");
+    const isObj = infoOrSamples && !Array.isArray(infoOrSamples);
+    const samples = isObj ? (infoOrSamples.energy_curve_samples || []) : (infoOrSamples || []);
+    if (!samples.length) return;
     const ns = "http://www.w3.org/2000/svg";
+    const w = 200;
+    const h = 28;
+    const dur = isObj ? Number(infoOrSamples.duration_s || 0) : 0;
+
+    // 1. Background colored section bands (intro / verse / build / drop / outro).
+    if (isObj && Array.isArray(infoOrSamples.sections) && dur > 0) {
+      for (const sec of infoOrSamples.sections) {
+        const x0 = (Math.max(0, Number(sec.start_s) || 0) / dur) * w;
+        const x1 = (Math.min(dur, Number(sec.end_s) || dur) / dur) * w;
+        const rect = document.createElementNS(ns, "rect");
+        rect.setAttribute("x", x0.toFixed(2));
+        rect.setAttribute("y", "0");
+        rect.setAttribute("width", Math.max(0.5, x1 - x0).toFixed(2));
+        rect.setAttribute("height", String(h));
+        rect.setAttribute("fill", SECTION_COLORS[sec.kind] || "transparent");
+        els.songSparkline.appendChild(rect);
+      }
+    }
+
+    // 2. Filled area + crisp energy polyline.
+    const n = samples.length;
+    const stride = n > 1 ? w / (n - 1) : w;
+    const pts = samples.map((v, i) => {
+      const x = i * stride;
+      const y = h - Math.max(0, Math.min(1, Number(v) || 0)) * (h - 3) - 1;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    });
+    const area = document.createElementNS(ns, "polygon");
+    area.setAttribute("points", `0,${h} ${pts.join(" ")} ${w},${h}`);
+    area.setAttribute("fill", "rgba(78, 161, 255, 0.22)");
+    els.songSparkline.appendChild(area);
+
     const poly = document.createElementNS(ns, "polyline");
-    poly.setAttribute("points", points);
+    poly.setAttribute("points", pts.join(" "));
     poly.setAttribute("fill", "none");
     poly.setAttribute("stroke", "currentColor");
-    poly.setAttribute("stroke-width", "1");
+    poly.setAttribute("stroke-width", "1.4");
     poly.setAttribute("stroke-linejoin", "round");
     els.songSparkline.appendChild(poly);
+
+    // 3. Target-length cutoff marker when shorter than full song.
+    const maxLen = resolveMaxLength();
+    if (dur > 0 && maxLen != null && maxLen < dur) {
+      const cx = (maxLen / dur) * w;
+      const line = document.createElementNS(ns, "line");
+      line.setAttribute("x1", cx.toFixed(2));
+      line.setAttribute("x2", cx.toFixed(2));
+      line.setAttribute("y1", "0");
+      line.setAttribute("y2", String(h));
+      line.setAttribute("stroke", "#ffd460");
+      line.setAttribute("stroke-width", "1.5");
+      line.setAttribute("stroke-dasharray", "3 2");
+      els.songSparkline.appendChild(line);
+    }
   }
 
   async function setSong(path) {
@@ -1090,7 +1475,7 @@
       loadRecentSongs();
     } catch (err) {
       console.warn("Failed to set song:", err);
-      alert(`Could not set song: ${err.message}`);
+      toast(`Could not set song: ${err.message}`, "error");
     }
   }
 
@@ -1111,9 +1496,10 @@
       renderCurrentSong(data);
       if (data.path) loadSongInfo(data.path).catch(() => {});
       loadRecentSongs();
+      toast(`Loaded song: ${data.name || file.name}`, "ok");
     } catch (err) {
       console.warn("Failed to upload song:", err);
-      alert(`Could not upload song: ${err.message}`);
+      toast(`Could not upload song: ${err.message}`, "error");
     }
   }
 
@@ -1156,7 +1542,8 @@
       chip.type = "button";
       chip.className = "song-chip";
       chip.title = row.path || "";
-      chip.textContent = row.name || basename(row.path || "");
+      const base = row.name || basename(row.path || "");
+      chip.textContent = row.duration_s ? `${base} (${formatDuration(row.duration_s)})` : base;
       if (row.path && row.path === currentSongPath) {
         chip.classList.add("active");
       }
@@ -1169,14 +1556,62 @@
   // -------- Wire-up --------
   els.selectAll.addEventListener("click", selectAll);
   els.deselectAll.addEventListener("click", deselectAll);
+  if (els.generatePlanBtn) els.generatePlanBtn.addEventListener("click", generatePlan);
   els.render.addEventListener("click", () => startRender(false));
   els.renderPreviewBtn.addEventListener("click", renderPreview);
+  if (els.planPreviewBtn) els.planPreviewBtn.addEventListener("click", () => renderCurrentPlan(true));
+  if (els.planRenderBtn) els.planRenderBtn.addEventListener("click", () => renderCurrentPlan(false));
+  if (els.promoteFinalBtn) els.promoteFinalBtn.addEventListener("click", () => renderCurrentPlan(false));
+  if (els.modalCancel) els.modalCancel.addEventListener("click", cancelActiveRender);
+  if (els.reopenModalBtn) {
+    els.reopenModalBtn.addEventListener("click", () => {
+      els.modal.classList.remove("hidden");
+    });
+  }
+  if (els.inspectorClose) {
+    els.inspectorClose.addEventListener("click", () => {
+      inspectedEntryIdx = null;
+      els.planInspector.classList.add("hidden");
+      for (const tile of els.planTimeline.children) tile.classList.remove("is-inspected");
+    });
+  }
+
+  // Sync Reuse up automatically when Moments / source increases so the user
+  // never hits the silent clamp bug.
+  if (els.momentsPerSource && els.sourceCap) {
+    els.momentsPerSource.addEventListener("change", () => {
+      const m = clampInt(els.momentsPerSource.value, 1, 8, 1);
+      const c = clampInt(els.sourceCap.value, 1, 8, 1);
+      if (m > c) els.sourceCap.value = String(m);
+    });
+  }
+
+  // Grid filter pills & filename search
+  for (const pill of document.querySelectorAll(".filter-pill")) {
+    pill.addEventListener("click", () => {
+      activeFilter = pill.dataset.filter || "all";
+      for (const p of document.querySelectorAll(".filter-pill")) {
+        p.classList.toggle("active", p === pill);
+      }
+      renderGrid();
+    });
+  }
+  if (els.gridSearch) {
+    els.gridSearch.addEventListener("input", () => {
+      searchQuery = (els.gridSearch.value || "").trim().toLowerCase();
+      renderGrid();
+    });
+  }
+
   els.theme.addEventListener("change", applyTheme);
   if (els.lengthMode) {
     els.lengthMode.addEventListener("change", syncLengthCustomVisibility);
-    // Sync once on load so a server-rendered initial value (e.g. when a
-    // future Phase persists the user's choice) lands in the right state.
     syncLengthCustomVisibility();
+  }
+  if (els.lengthCustom) {
+    els.lengthCustom.addEventListener("input", () => {
+      if (lastSongInfo) renderSparkline(lastSongInfo);
+    });
   }
   els.modalClose.addEventListener("click", closeModal);
   els.copyPath.addEventListener("click", copyPath);
@@ -1191,7 +1626,6 @@
   els.songFile.addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
     if (file) uploadSong(file);
-    // Reset so re-picking the same file re-fires "change".
     e.target.value = "";
   });
   els.songUsePathBtn.addEventListener("click", () => {
@@ -1206,12 +1640,30 @@
     }
   });
 
+  window.addEventListener("beforeunload", () => {
+    if (saveTimer) {
+      navigator.sendBeacon(
+        "/api/selection",
+        new Blob([JSON.stringify({ excluded: [...excluded] })], { type: "application/json" }),
+      );
+    }
+    if (prefsSaveTimer) {
+      navigator.sendBeacon(
+        "/api/preferences",
+        new Blob([JSON.stringify({
+          favorited: [...favorited],
+          banned: [...banned],
+          pinned_entries: pinnedEntries,
+        })], { type: "application/json" }),
+      );
+    }
+  });
+
   loadOptions();
   loadPreferences();
   loadImportSources();
   loadCurrentSong();
   loadCandidateSongs();
   loadRecentSongs();
-  // Load sources first so the plan can resolve thumb URLs via path → /thumbs/<key>.jpg.
   loadSources().finally(loadPlan);
 })();

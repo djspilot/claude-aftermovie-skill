@@ -1,95 +1,157 @@
 # aftermovie
 
-GoPro Quik-style aftermovie generator, driven by a prompt. Point Claude (or the CLI) at a folder of clips + a song, get a beat-synced MP4 back.
+GoPro Quik-style aftermovie generator, driven by a prompt, a CLI, or a local web GUI. Point Claude, the CLI, or `aftermovie select` at a folder of clips + a song, and get a beat-synced MP4 back.
 
-This is a Claude Code skill. It runs locally via ffmpeg + librosa; no cloud.
+Runs 100% locally via `ffmpeg` + `librosa` + GPMF telemetry; no cloud upload, no accounts.
+
+## Highlights
+
+- **Smart scoring & pacing** — combines GoPro HiLight tags, GPMF accelerometer/gyro/GPS9+GPS5 telemetry, motion energy, audio peaks, face detection, sharpness/exposure penalties, perceptual + semantic deduplication, burst suppression, and librosa song-section phrasing (`intro` / `verse` / `build` / `chorus` / `outro`).
+- **Interactive web GUI (`aftermovie select`)** — browse and curate clips/photos/Live Photos, inspect song energy sections with built-in audio playback, generate & edit beat-synced plans (reorder, pin, remove, inspect "Why this won?" score bars, adjust transitions), preview fast at 720p, and watch rendered MP4s directly in the browser.
+- **MCP server for Claude Code** — supports both `mcp >= 2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`) with background jobs, plan inspection/tweaking, and full config parity with the CLI.
+- **Fast local rendering** — hardware-accelerated VideoToolbox HEVC on Apple Silicon (plus optional NVENC on NVIDIA GPUs), parallel per-cut encoding, persistent analyze/song/prerender caches, and a 720p `--preview` mode.
+- **Mixed media & devices** — native video (`.mp4`, `.mov`, `.m4v`, `.insv`, `.lrv`), iPhone Live Photos (paired `.HEIC`+`.MOV` and single-file embedded MOVs via `exiftool`), standalone stills with Ken Burns motion, and direct import from GoPro SD cards, Apple Photos, or connected USB devices.
 
 ## Install
 
 ```bash
-# clone, then:
-brew install ffmpeg                            # if you don't have it
+# macOS (Homebrew)
+brew install ffmpeg                            # optional: brew install exiftool
 bash scripts/setup.sh                          # creates ~/.skills-data/aftermovie/venv
 ```
 
-`setup.sh` is idempotent. It installs the package into a local venv so your global Python stays clean and runs `aftermovie doctor` to confirm everything's wired up.
+On Linux / manual setups:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[mcp]"                        # or ".[all]" for mediapipe/opencv/heif extras
+aftermovie doctor
+```
+
+`scripts/setup.sh` is idempotent: it installs into `~/.skills-data/aftermovie/venv`, registers the MCP server in `~/.claude/.mcp.json`, and runs `aftermovie doctor`.
+
+## Use it from the Web GUI (`aftermovie select`)
+
+```bash
+aftermovie select ~/Movies/Iceland2026 --song ~/Music/song.mp3
+```
+
+Opens a local dark-mode workspace in your browser where you can:
+
+1. Filter, search, favorite (★), ban (✕), or trim source clips and photos.
+2. Pick or upload a song and see its detected BPM, sections, and target length cutoff on an interactive energy curve.
+3. Click **Generate Plan** to preview the exact beat-synced timeline, reorder/pin/remove cuts, inspect per-cut score components, and tweak transitions.
+4. Click **Preview Plan** for a fast 720p draft, then **Render Plan** (or promote a preview) and watch the output right in the modal.
 
 ## Use it from Claude Code
 
-The skill lives at `SKILL.md`. Once `~/.claude/skills/aftermovie` points at this repo, ask Claude things like:
+The skill lives at [SKILL.md](SKILL.md). Once `~/.claude/skills/aftermovie` points at this repo (and Claude Code is restarted after `scripts/setup.sh`), ask Claude:
 
 > Make me an aftermovie from `~/Movies/Iceland2026` using `~/Music/song.mp3`
 
-Claude will analyze the clips, pick beats, and render an MP4.
+Claude will analyze the folder, propose a beat-synced plan, let you tweak cuts, and render the final MP4 via the MCP tools.
 
 ## Use it from the CLI
 
+One-shot edit (full song length by default, or pass `--length` / `--max-length`):
+
 ```bash
-~/.skills-data/aftermovie/venv/bin/aftermovie auto \
+aftermovie auto \
   --clips ~/Movies/Iceland2026 \
   --song ~/Music/song.mp3 \
   --output ~/Movies/iceland.mp4 \
   --theme cinematic
 ```
 
-Or stage it (much faster on a second iteration since `analyze` is the slow step):
+Fast 720p draft before a full render:
+
+```bash
+aftermovie auto --clips ~/Movies/Iceland2026 --song ~/Music/song.mp3 \
+  --output ~/Movies/iceland-preview.mp4 --theme cinematic --preview
+```
+
+Or run the pipeline stage-by-stage (reusing `catalog.json` / `plan.json` for instant iteration):
 
 ```bash
 aftermovie analyze --clips <folder> --out catalog.json
-aftermovie score   --catalog catalog.json --song <track> --out plan.json
-# inspect plan.json, tweak entries
+aftermovie score   --catalog catalog.json --song <track> --out plan.json --theme punchy
+# inspect or edit plan.json
 aftermovie render  --plan plan.json --output out.mp4
+# promote a preview plan to final quality:
+aftermovie render  --from-plan plan.json --output out-final.mp4
 ```
 
-`aftermovie doctor` reports the state of ffmpeg, deps, LUTs, and optional extras.
+### CLI subcommands
+
+| Command | Purpose |
+| --- | --- |
+| `aftermovie auto` | Full analyze → score → render pipeline |
+| `aftermovie select [folder]` | Launch the interactive local web GUI |
+| `aftermovie analyze` | Scan clips/stills + telemetry/motion/audio into `catalog.json` |
+| `aftermovie score` | Analyze song + build a beat-synced `plan.json` |
+| `aftermovie render` (`render-from-plan`) | Render an MP4 from a `plan.json` (supports `--preview`, `--from-plan`, `--dry-run`) |
+| `aftermovie import` | Import footage from Apple Photos, GoPro SD cards, or USB devices |
+| `aftermovie bench --plan <plan.json>` | Benchmark available video encoders against a plan |
+| `aftermovie cache stats\|clear` | Inspect or clear the prerender clip cache |
+| `aftermovie init-config` / `show-config` | Create or inspect `~/.aftermovie/aftermovie.env` defaults |
+| `aftermovie doctor` | Check `ffmpeg`, encoders, optional ML extras, fonts, and LUTs |
 
 ## Themes
 
-Four built-in bundles (LUT + music level + speed-ramp policy):
+Four built-in presets in [src/aftermovie/themes.py](src/aftermovie/themes.py) (see [references/themes.md](references/themes.md)):
 
-- `cinematic` — neutral cool, lifted blacks, music -10dB
-- `punchy` — high-contrast, saturated, music -6dB
-- `chill` — desaturated, warm, no speed ramps
-- `nostalgic` — film-look fade, yellow highlights
+| Theme | LUT | Music | Pace | Transitions | Audio mix | Speed ramps |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cinematic` | `cinematic.cube` | `-9 dB` | `medium` | `soft` | `ducked` | on |
+| `punchy` | `punchy.cube` | `-6 dB` | `fast` | `auto` | `ducked` | on |
+| `chill` | `chill.cube` | `-10 dB` | `slow` | `soft` | `ducked` | off |
+| `nostalgic` | `nostalgic.cube` | `-10 dB` | `medium` | `soft` | `ducked` | on |
 
-Pass `--theme <name>`. Drop your own `.cube` files into `assets/luts/` to add more.
+Pass `--theme <name>`. Drop custom `.cube` files into `assets/luts/` and select them with `--lut <name>` (or `--lut none` to disable grading). Explicit CLI flags always override theme values.
 
-## Output
+## Output & Hardware Acceleration
 
-H.264 video, AAC audio, 1080p @ 30fps by default. Override with `--res 3840x2160` or `--fps 60`. Vertical (`--aspect 9:16`) and square (`--aspect 1:1`) are supported.
-
-The scorer logs *why* it picked each clip (`hilight_tag`, `high_accel_jump`, `motion_peak`, etc.) into `plan.json`.
+- **Defaults**: 1080p (`1920x1080`) @ 30fps, 16:9, full song duration (override with `--res 3840x2160`, `--fps 60`, `--aspect 9:16` / `1:1`, `--length 60`).
+- **Encoders**: `hevc_videotoolbox` on Apple Silicon (`h264_videotoolbox` available), `libx264` elsewhere, plus opt-in `h264_nvenc` / `hevc_nvenc` via `AFTERMOVIE_VIDEO_CODEC`.
+- **Explainability**: Every entry in `plan.json` records `reasons` and per-component `components` (`hilight_tag`, `accl_jump`, `gps_speed`, `motion`, `audio`, `audio_peak`, `gyro_spin`, `face`, `user_favorite`, `blurry`, `poor_exposure`).
 
 ## Development
 
 ```bash
-~/.skills-data/aftermovie/venv/bin/pip install -e ".[dev]"
-~/.skills-data/aftermovie/venv/bin/pytest
+pip install -e ".[dev,mcp]"
+ruff check src tests
+pytest
 ```
 
-Test fixtures are generated by `python tests/fixtures/build.py` and committed as binaries (~2MB).
+Test fixtures are generated by `python tests/fixtures/build.py` and committed under `tests/fixtures/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture notes and contribution guidelines.
 
 ## Repository layout
 
-```
-aftermovie/
-  SKILL.md                        # entrypoint Claude reads
-  pyproject.toml                  # package + deps
-  src/aftermovie/                 # the implementation
-    cli.py                        # argparse dispatcher
-    config.py                     # paths, defaults, themes
-    types.py                      # ClipInfo, Plan, Candidate
-    telemetry/                    # GoPro GPMF + HiLight parsers
-    analyze/                      # motion, audio, clip orchestrator
-    score/                        # song analysis + scoring
-    render/                       # ffmpeg filtergraphs + pipeline
-    mcp_server/                   # MCP tools (phase 2)
-  assets/luts/                    # color LUTs (.cube)
-  references/                     # editing recipe, themes, GPMF format
-  tests/                          # pytest suite
+```text
+claude-aftermovie-skill/
+  SKILL.md                        # Claude Code skill instructions
+  CONTEXT.md                      # Architecture & scope boundaries
+  CONTRIBUTING.md                 # Development & PR guidelines
+  pyproject.toml                  # Package metadata, optional extras, ruff config
+  src/aftermovie/
+    cli.py                        # Subcommand CLI dispatcher
+    effective_config.py           # Layered CLI > env > theme > defaults resolver
+    themes.py                     # Canonical theme presets & ThemeResolver
+    pipeline_runner.py            # Shared auto + plan-only pipeline engine
+    telemetry/                    # Recursive GPMF (ACCL/GYRO/GPS5/GPS9) & streaming HMMT
+    analyze/                      # Motion, audio, faces, quality, embeddings, Live Photos, cache
+    score/                        # Song analysis + cache, 11-component scorer, dedup
+    render/                       # Encoders, speed ramps, transitions, reframing, prerender cache
+    select/                       # Local web GUI server + static frontend
+    import_sources/               # GoPro SD, Apple Photos, ImageCapture USB importers
+    mcp_server/                   # MCP v1/v2 server + background job registry
+  assets/luts/                    # Built-in .cube color LUTs
+  references/                     # Editing recipe, themes, GPMF format
+  tests/                          # Pytest suite + synthetic media fixtures
   scripts/
-    aftermovie.py                 # back-compat shim → aftermovie.cli:main
-    setup.sh                      # one-time installer
+    aftermovie.py                 # Back-compat shim → aftermovie.cli:main
+    setup.sh                      # One-time local installer & MCP setup
 ```
 
 ## License

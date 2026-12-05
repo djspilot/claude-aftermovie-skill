@@ -70,7 +70,10 @@ def _under_skipped_dir(p: Path, root: Path) -> bool:
     return any(part in SKIP_DIR_NAMES for part in rel.parts[:-1])
 
 
-def find_live_photos_and_stills(folder: Path) -> tuple[list[Path], list[Path], int]:
+def find_live_photos_and_stills(
+    folder: Path,
+    filter_fn=None,
+) -> tuple[list[Path], list[Path], int]:
     """Split stills into (extracted_live_photo_movs, real_stills, orphan_markers).
 
     For each HEIC/JPG without a same-stem MOV sibling, probe for an embedded
@@ -78,6 +81,10 @@ def find_live_photos_and_stills(folder: Path) -> tuple[list[Path], list[Path], i
     returned as MOV paths the analyzer should treat as video. `orphan_markers`
     counts HEICs with an Apple ContentIdentifier but no extractable video —
     surfaced to the user as a hint to re-export.
+
+    If `filter_fn` is provided, each source still is tested BEFORE extraction
+    so excluded single-file Live Photos are skipped instead of being extracted
+    to a cache path that no longer matches `.aftermovie-selection.json`.
     """
     from aftermovie.analyze.live_photo import (
         exiftool_available,
@@ -86,6 +93,8 @@ def find_live_photos_and_stills(folder: Path) -> tuple[list[Path], list[Path], i
     )
 
     stills = find_stills_excluding_live_pairs(folder)
+    if filter_fn is not None:
+        stills = [s for s in stills if filter_fn(s)]
     movs: list[Path] = []
     real_stills: list[Path] = []
     orphan_markers = 0
@@ -103,21 +112,21 @@ def find_live_photos_and_stills(folder: Path) -> tuple[list[Path], list[Path], i
 
 
 def find_stills_excluding_live_pairs(folder: Path) -> list[Path]:
-    """Return the still files that have NO same-stem video sibling.
+    """Return the still files that have NO same-stem video sibling in the same directory.
 
     A `IMG_0488.HEIC` next to `IMG_0488.MOV` is treated as a Live Photo and the
     HEIC is dropped — the MOV is what the catalog should hold.
     """
     if not folder.is_dir():
         return []
-    by_stem: dict[str, list[Path]] = {}
+    by_dir_stem: dict[tuple[Path, str], list[Path]] = {}
     for p in folder.rglob("*"):
         if (p.is_file()
                 and not p.name.startswith(".")
                 and not _under_skipped_dir(p, folder)):
-            by_stem.setdefault(p.stem, []).append(p)
+            by_dir_stem.setdefault((p.parent, p.stem), []).append(p)
     out: list[Path] = []
-    for stem, files in by_stem.items():
+    for _key, files in by_dir_stem.items():
         stills = [f for f in files if f.suffix in STILL_EXTS]
         videos = [f for f in files if f.suffix in LIVE_PHOTO_VIDEO_EXTS]
         if videos:
@@ -220,8 +229,14 @@ def materialize_still_duo(a: Path, b: Path,
         return out
 
     png_a = _decode_to_png(a)
-    png_b = _decode_to_png(b)
+    png_b = _decode_to_png(b) if png_a is not None else None
     if png_a is None or png_b is None:
+        for p in (png_a, png_b):
+            if p is not None:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
         return None
 
     w, h = (int(x) for x in target_res.split("x"))

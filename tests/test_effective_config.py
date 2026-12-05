@@ -153,7 +153,7 @@ def test_resolve_theme_from_env_file(tmp_path: Path):
 def test_resolve_returns_frozen_dataclass(tmp_path: Path):
     cfg = resolve(env_file=tmp_path / "missing.env")
     assert isinstance(cfg, EffectiveConfig)
-    with pytest.raises(Exception):
+    with pytest.raises(AttributeError):
         cfg.aspect = "1:1"  # type: ignore[misc]
 
 

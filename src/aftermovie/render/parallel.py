@@ -79,7 +79,7 @@ from aftermovie.ffmpeg_cmd import log
 if TYPE_CHECKING:  # pragma: no cover - import-cycle guard
     from aftermovie.render.chip import ChipInfo
     from aftermovie.render.encoder import EncoderProfile
-    from aftermovie.render.pipeline import ProgressCallback, ProgressEvent
+    from aftermovie.render.pipeline import ProgressCallback
 
 
 # Hard upper bound on the pool size regardless of chip/env. Above 8, the
@@ -128,13 +128,15 @@ _WorkItem = tuple[int, dict, Path]
 def _build_executor(max_workers: int):
     """Prefer ProcessPoolExecutor; fall back to ThreadPoolExecutor.
 
-    Some environments (Windows without `if __name__ == '__main__'`,
-    sandbox runners that block `fork`/`spawn`) can't start a process
-    pool. The fallback keeps the renderer functional, trading per-worker
-    process isolation for GIL contention — fine when ffmpeg is the real
-    workhorse.
+    When called from a multi-threaded process (MCP server / select web GUI),
+    use `spawn` to avoid `os.fork()` deadlocks and Python 3.12+ warnings.
     """
+    import multiprocessing
+    import threading
     try:
+        if threading.active_count() > 1:
+            ctx = multiprocessing.get_context("spawn")
+            return ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx)
         return ProcessPoolExecutor(max_workers=max_workers)
     except (OSError, RuntimeError, ValueError):
         return ThreadPoolExecutor(max_workers=max_workers)

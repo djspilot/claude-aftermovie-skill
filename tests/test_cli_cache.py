@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
 from aftermovie import config
 from aftermovie.cli import build_parser

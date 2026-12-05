@@ -218,12 +218,47 @@ def detect_sections(
     return sections
 
 
-def analyze_song(song_path: Path) -> dict[str, Any]:
+_SONG_CACHE_VERSION = 1
+
+
+def _song_cache_path(song_path: Path) -> Path | None:
+    """Return cache path for `analyze_song(song_path)`, or None if unstatable."""
+    import hashlib
+    from aftermovie import config
+
+    try:
+        resolved = Path(song_path).expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    seed = f"v{_SONG_CACHE_VERSION}|{resolved}|{st.st_mtime_ns}|{st.st_size}"
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()
+    return config.data_dir() / "song-cache" / f"{digest}.json"
+
+
+def analyze_song(song_path: Path, *, use_cache: bool = True) -> dict[str, Any]:
     """
     Use librosa to get tempo, beat times, and estimated downbeats.
     Returns: {duration_s, tempo_bpm, beats, downbeats, intro_end_s,
               energy_per_s, onset_peaks, sections}
+
+    Results are cached on disk under `~/.skills-data/aftermovie/song-cache/`
+    keyed by `(abs_path, mtime_ns, size)` so repeat scores & renders skip
+    librosa reload + beat tracking.
     """
+    import json
+    import os
+    import tempfile
+
+    cache_file = _song_cache_path(song_path) if use_cache else None
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text())
+            if isinstance(cached, dict) and "beats" in cached and "sections" in cached:
+                return cached
+        except (OSError, ValueError):
+            pass
+
     import numpy as np
     import librosa
 
@@ -285,7 +320,7 @@ def analyze_song(song_path: Path) -> dict[str, Any]:
         for s in detect_sections(duration, tempo_val, beats, energy_list)
     ]
 
-    return {
+    result = {
         "duration_s": duration,
         "tempo_bpm": tempo_val,
         "beats": beats,
@@ -295,3 +330,20 @@ def analyze_song(song_path: Path) -> dict[str, Any]:
         "onset_peaks": onset_peaks,
         "sections": sections,
     }
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(cache_file.parent), prefix=".song_", suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(result, fh)
+                os.replace(tmp_path, cache_file)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except OSError:
+            pass
+    return result

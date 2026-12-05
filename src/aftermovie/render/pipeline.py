@@ -26,6 +26,8 @@ from aftermovie.render.audio_mix import filtergraph as audio_filtergraph
 from aftermovie.render.audio_mix import needs_clip_audio
 from aftermovie.render.chip import detect_chip
 from aftermovie.render.encoder import (
+    X264,
+    X264_PREVIEW,
     EncoderProfile,
     hwaccel_input_flags,
     select_from_env,
@@ -91,8 +93,36 @@ def _source_has_audio(src: Path) -> bool:
             check=True, capture_output=True, text=True,
         ).stdout.strip()
         return bool(out)
-    except subprocess.CalledProcessError:
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
         return False
+
+
+def _escape_filter_path(p: Path) -> str:
+    """Escape special characters for ffmpeg filter option values (e.g. lut3d)."""
+    s = p.as_posix()
+    return (
+        s.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace(",", "\\,")
+    )
+
+
+def _atempo_chain(speed: float) -> list[str]:
+    """Build chained `atempo` filters for arbitrary speeds (ffmpeg requires [0.5, 2.0] per stage)."""
+    s = max(0.1, min(8.0, float(speed)))
+    if abs(s - 1.0) < 1e-4:
+        return []
+    steps: list[str] = []
+    while s < 0.5:
+        steps.append("atempo=0.5000")
+        s /= 0.5
+    while s > 2.0:
+        steps.append("atempo=2.0000")
+        s /= 2.0
+    if abs(s - 1.0) >= 1e-4:
+        steps.append(f"atempo={s:.4f}")
+    return steps
 
 
 def _aspect_dims(aspect: str, target_res: str) -> tuple[int, int]:
@@ -148,6 +178,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
             encoder=encoder,
             keep_audio=keep_audio,
             audio_interest_threshold=_audio_interest_threshold(),
+            enable_reframe=enable_reframe,
         )
         cache_key = cache.key_for(entry, opts)
         cached = cache.get(cache_key)
@@ -220,7 +251,8 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         )
 
     if reframe_filter:
-        # crop → scale to target res (the crop already enforces the aspect ratio).
+        # Reset PTS to 0 before crop so the time-based reframe lerp starts at t=0.
+        vfilter.append("setpts=PTS-STARTPTS")
         vfilter.append(reframe_filter)
         vfilter.append(f"scale={target_w}:{target_h}")
     else:
@@ -241,29 +273,27 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
             vfilter.append(aspect_filter(aspect, target_res))
 
     if is_ramp:
-        # Two-segment speed ramp via time-varying setpts. The expression
-        # linearly interpolates the PTS scale factor (1/speed) from
-        # f0=1/s_start at input time T=0 to f1=1/s_end at T=duration.
-        # ffmpeg evaluates per-frame: new_pts = (f0 + (f1-f0)*T/D) * old_pts.
-        # The resulting visible motion ramp matches the (s_start, s_end)
-        # endpoints; the actual output length is approximately
-        # `duration * (f0+f1)/2`, with `-t slot_dur` truncating any overshoot
-        # and tpad below padding any undershoot to keep beat-sync exact.
+        # Exact integral of linear PTS slowdown factor f(t) = f0 + (f1-f0)*(t/D):
+        #   t_out(t) = (f0 + 0.5*(f1 - f0)*(t/D)) * t
+        # Derivative dt_out/dt = f0 + (f1 - f0)*(t/D), which starts at f0=1/s_start,
+        # ends at f1=1/s_end, is strictly monotonic for all positive speeds (never
+        # freezes or reverses PTS on 0.4->1.0 ramps), and yields exact output
+        # duration D*(f0+f1)/2.
         f0 = 1.0 / max(s_start, 0.0001)
         f1 = 1.0 / max(s_end, 0.0001)
         d_safe = max(duration, 0.0001)
         vfilter.append(
-            f"setpts='({f0:.4f} + ({f1 - f0:+.4f})*(T/{d_safe:.4f}))*PTS'"
+            f"setpts='({f0:.4f} + 0.5*({f1 - f0:+.4f})*(T/{d_safe:.4f}))*(PTS-STARTPTS)'"
         )
     elif speed != 1.0:
-        vfilter.append(f"setpts={1.0/speed:.4f}*PTS")
+        vfilter.append(f"setpts={1.0/speed:.4f}*(PTS-STARTPTS)")
     # Color-consistency nudge from the planner (catalog-median luma match).
     # Before the LUT so the grade sits on already-normalized footage.
     luma_offset = float(entry.get("luma_offset") or 0.0)
     if abs(luma_offset) >= 0.02:
         vfilter.append(f"eq=brightness={luma_offset:.4f}")
     if lut:
-        vfilter.append(f"lut3d={lut.as_posix()}")
+        vfilter.append(f"lut3d='{_escape_filter_path(lut)}'")
     vfilter.append(f"fps={target_fps}")
     # Hold the last frame if we couldn't read enough source to fill the slot.
     if is_ramp:
@@ -311,7 +341,8 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     ]
     video_input_idx = 1 if audio_input_idx is not None else 0
     if keep_audio:
-        a_steps: list[str] = []
+        # Reset audio PTS FIRST so afade/atrim operate on 0-based timestamps.
+        a_steps: list[str] = ["asetpts=N/SR/TB"]
         # Intelligent-audio gate: when this cut has little voice-band content,
         # mute it pre-mix so the duck sidechain stays clean and the music
         # plays unencumbered. Threshold from env (default 0.35).
@@ -320,12 +351,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         if threshold > 0 and interest < threshold:
             a_steps.append("volume=0")
         if speed != 1.0:
-            # atempo cannot ramp linearly across a clip, so when the video
-            # ramps we apply atempo at the average speed. Ramps tend to
-            # coincide with action moments where music dominates the mix
-            # anyway, so the small drift from a "true" audio ramp is
-            # inaudible after the music duck.
-            a_steps.append(f"atempo={max(0.5, min(2.0, speed)):.4f}")
+            a_steps.extend(_atempo_chain(speed))
         if pad_dur > 0.05:
             # Pad audio with silence so it matches the tpad'd video length.
             a_steps.append(f"apad=pad_dur={pad_dur:.3f}")
@@ -489,7 +515,8 @@ def cmd_render(args: argparse.Namespace, *,
     plan = json.loads(Path(args.plan).expanduser().read_text())
     output = Path(args.output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    lut = resolve_lut(plan.get("lut"))
+    is_preview = bool(plan.get("preview", False))
+    lut = None if is_preview else resolve_lut(plan.get("lut"))
     target_res = plan.get("resolution", DEFAULT_RES)
     target_fps = plan.get("fps", DEFAULT_FPS)
     aspect = plan.get("aspect", "16:9")
@@ -501,14 +528,16 @@ def cmd_render(args: argparse.Namespace, *,
 
     transitions_active = has_non_cut(entries)
     keep_audio = needs_clip_audio(audio_mix)
-    use_filter_complex = transitions_active or bool(titles)
+    has_active_titles = any(isinstance(t, dict) and t.get("text") for t in titles)
+    use_filter_complex = transitions_active or has_active_titles
 
-    # B1+B3: resolve the encoder profile once per render. detect_chip() is
-    # cheap (one sysctl on darwin, nothing elsewhere) and select_from_env
-    # honours AFTERMOVIE_VIDEO_CODEC while falling back gracefully when an
-    # env value asks for a profile ffmpeg doesn't ship.
+    # B1+B3: resolve the encoder profile once per render. In preview mode,
+    # drop software x264 to ultrafast/crf26 so iteration renders finish in
+    # seconds instead of competing with final-quality presets.
     chip = detect_chip()
     encoder = select_from_env(chip)
+    if is_preview and encoder is X264:
+        encoder = X264_PREVIEW
     # B4: pool size from the chip × encoder heuristic, honouring
     # AFTERMOVIE_RENDER_WORKERS for ops tuning / deterministic CI.
     max_workers = choose_max_workers(chip, encoder)
@@ -563,21 +592,18 @@ def cmd_render(args: argparse.Namespace, *,
             aspect=aspect, target_res=target_res, fps=target_fps,
             lut=lut, encoder=encoder, keep_audio=keep_audio,
             audio_interest_threshold=_audio_interest_threshold(),
+            enable_reframe=enable_reframe,
         ) if cache is not None else None
 
         cache_hits: dict[int, Path] = {}
         cache_keys: dict[int, str] = {}
         work_misses: list[tuple[int, dict, Path]] = []
+        hit_count = 0
         for idx, (entry, out_clip) in enumerate(work):
             if cache is not None and prerender_opts is not None:
                 key = cache.key_for(entry, prerender_opts)
                 hit = cache.get(key)
                 if hit is not None:
-                    # Materialize into the workdir at the expected path so
-                    # the downstream assemble pass treats it like a freshly
-                    # rendered clip. Hard-link is cheap (same inode); fall
-                    # back to copy when the cache lives on a different
-                    # volume from the temp dir.
                     out_clip.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         out_clip.unlink(missing_ok=True)
@@ -586,11 +612,14 @@ def cmd_render(args: argparse.Namespace, *,
                         import shutil as _shutil
                         _shutil.copy2(hit, out_clip)
                     cache_hits[idx] = out_clip
-                    # Synthetic 100% progress so the GUI bar advances on hits.
+                    hit_count += 1
+                    # Emit monotonic hit count (1..n_hits / n_entries) instead
+                    # of raw `idx + 1`, so a hit on the last clip never jumps
+                    # the bar to 100% before misses start.
                     if progress_cb is not None:
                         progress_cb(ProgressEvent(
                             stage="prerender",
-                            stage_index=idx + 1,
+                            stage_index=hit_count,
                             stage_total=n_entries,
                             fraction_in_stage=1.0,
                             current_pid=None,
@@ -600,9 +629,7 @@ def cmd_render(args: argparse.Namespace, *,
             work_misses.append((idx, entry, out_clip))
 
         # B4: factory binds the encode flags so the parallel helper only
-        # sees `(entry, out_clip, idx, total) -> bool`. `functools.partial`
-        # over a module-level function is picklable, which keeps the
-        # ProcessPoolExecutor path viable.
+        # sees `(entry, out_clip, idx, total) -> bool`.
         factory = functools.partial(
             _prerender_worker,
             aspect=aspect, target_res=target_res, target_fps=target_fps,
@@ -611,13 +638,24 @@ def cmd_render(args: argparse.Namespace, *,
             enable_reframe=enable_reframe,
         )
 
-        # parallel_prerender only sees the misses; results align with
-        # `work_misses` in order.
+        # Offset miss progress events by `hit_count` over `n_entries` so the
+        # combined hits + misses advance smoothly from 0% -> 100%.
+        def _miss_progress(ev: ProgressEvent) -> None:
+            if progress_cb is None:
+                return
+            progress_cb(ProgressEvent(
+                stage=ev.stage,
+                stage_index=hit_count + ev.stage_index,
+                stage_total=n_entries,
+                fraction_in_stage=ev.fraction_in_stage,
+                current_pid=ev.current_pid,
+            ))
+
         miss_work = [(entry, out_clip) for _, entry, out_clip in work_misses]
         miss_results = parallel_prerender(
             miss_work, factory,
             max_workers=max_workers,
-            progress_cb=progress_cb,
+            progress_cb=_miss_progress if progress_cb is not None else None,
             encoder_name=encoder.name,
         ) if miss_work else []
 
@@ -730,8 +768,21 @@ def _run_assemble_with_progress(
 
 def _render_concat(clip_paths: list[Path], out: Path, *, keep_audio: bool,
                    progress_cb: ProgressCallback | None = None) -> None:
+    if len(clip_paths) == 1:
+        shutil.copyfile(clip_paths[0], out)
+        if progress_cb is not None:
+            progress_cb(ProgressEvent(
+                stage="assemble", stage_index=1, stage_total=1,
+                fraction_in_stage=1.0, current_pid=None,
+            ))
+        return
     concat_file = out.parent / "concat.txt"
-    concat_file.write_text("\n".join(f"file '{p.as_posix()}'" for p in clip_paths))
+
+    def _quote_concat(p: Path) -> str:
+        # ffmpeg concat demuxer escapes single quotes inside '...' as '\''
+        return p.as_posix().replace("'", r"'\''")
+
+    concat_file.write_text("\n".join(f"file '{_quote_concat(p)}'" for p in clip_paths))
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-f", "concat", "-safe", "0", "-i", str(concat_file),
@@ -779,21 +830,27 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
             final_v = "v_out"
 
     if keep_audio:
-        # If any soft/auto crossfade transitions are active, glue audio with
-        # acrossfade so seams match the video xfade. Otherwise plain concat.
-        soft_audio = any(
-            (e.get("transition_in", {}).get("kind") or "cut") != "cut"
-            for e in entries
-        )
+        # Match audio seams 1:1 with video seams in `build_xfade_graph`:
+        # non-cut boundaries with tdur >= 0.05 use `acrossfade=d=tdur`, while
+        # hard-cut boundaries use `concat=n=2:v=0:a=1` (0s overlap) so mixed
+        # cut/crossfade edits never drift 100ms per hard cut.
+        soft_audio = has_non_cut(entries)
         if soft_audio and n_clips > 1:
             last = "0:a"
             for i in range(1, n_clips):
-                tdur = float(entries[i].get("transition_in", {}).get("duration_s") or 0.1)
-                tdur = max(0.05, min(0.9, tdur))
+                t = entries[i].get("transition_in") or {}
+                kind = t.get("kind") or "cut"
+                tdur = float(t.get("duration_s") or 0.0)
                 label = f"axf{i}" if i < n_clips - 1 else "a_out"
-                parts.append(
-                    f"[{last}][{i}:a]acrossfade=d={tdur:.3f}:c1=tri:c2=tri[{label}]"
-                )
+                if kind != "cut" and tdur >= 0.05:
+                    tdur = max(0.05, min(0.9, tdur))
+                    parts.append(
+                        f"[{last}][{i}:a]acrossfade=d={tdur:.3f}:c1=tri:c2=tri[{label}]"
+                    )
+                else:
+                    parts.append(
+                        f"[{last}][{i}:a]concat=n=2:v=0:a=1[{label}]"
+                    )
                 last = label
         else:
             a_concat = "".join(f"[{i}:a]" for i in range(n_clips))
@@ -828,7 +885,8 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
                progress_cb: ProgressCallback | None = None) -> None:
     song = plan["song"]
     music_db = plan.get("music_db", -8)
-    a_filter = audio_filtergraph(audio_mix, music_db)
+    clip_db = plan.get("clip_db")
+    a_filter = audio_filtergraph(audio_mix, music_db, clip_db=clip_db)
 
     # Probe intermediate duration so we can fade the final audio out at the tail.
     try:
@@ -837,8 +895,17 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
              "-of", "csv=p=0", str(intermediate)],
             check=True, capture_output=True, text=True,
         ).stdout.strip())
-    except (subprocess.CalledProcessError, ValueError):
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError, ValueError):
         dur = 0.0
+
+    # Loudness-normalize the mix to -14 LUFS BEFORE the tail fade so dynamic
+    # loudnorm never pumps/fights the fade-out back up to full volume.
+    # loudnorm internally upsamples to 192kHz — aresample restores 48k.
+    a_filter = (
+        a_filter.replace("[a_out]", "[a_norm]")
+        + ";[a_norm]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a_out]"
+    )
+
     # Scale the fade to the output length: 1.5s tail for normal-length edits,
     # shorter when the output is very short. Always at least 200ms.
     fade_out_d = max(0.2, min(1.5, dur * 0.05))
@@ -848,15 +915,6 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
             a_filter.replace("[a_out]", "[a_pre]")
             + f";[a_pre]afade=t=out:st={fade_start:.3f}:d={fade_out_d:.3f}[a_out]"
         )
-
-    # Loudness-normalize the final mix to -14 LUFS (streaming standard) so
-    # every export sounds consistent across phone/TV regardless of how hot
-    # the song file was mastered. After the tail fade, last in the chain.
-    # loudnorm internally upsamples to 192kHz — aresample restores 48k.
-    a_filter = (
-        a_filter.replace("[a_out]", "[a_norm]")
-        + ";[a_norm]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a_out]"
-    )
 
     # Where in the song do the cuts actually live? The planner places the
     # first cut at song_meta.intro_end_s, so we seek the music there so

@@ -11,9 +11,21 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+try:
+    # mcp >= 2.0 renamed FastMCP → MCPServer
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
-from aftermovie.analyze.clip import analyze_clip, discover_sources
+from aftermovie.analyze.analyze_cache import analyze_cache
+from aftermovie.analyze.clip import (
+    _STILL_ORIGIN,
+    _analyze_clip_for_pool,
+    discover_sources,
+)
+from aftermovie.analyze.duplicates import group_duplicates
+from aftermovie.analyze.parallel import choose_max_workers, parallel_analyze
+from aftermovie.analyze.preferences import load_preferences
 from aftermovie.config import (
     DEFAULT_TARGET_LEN_S,
     THEMES,
@@ -23,12 +35,13 @@ from aftermovie.config import (
 from aftermovie.effective_config import resolve as resolve_config
 from aftermovie.env_config import load_env_file
 from aftermovie.mcp_server import jobs
-from aftermovie.pipeline_runner import AutoOpts, run_auto
+from aftermovie.pipeline_runner import opts_from_namespace, run_auto
+from aftermovie.render.chip import detect_chip
 from aftermovie.render.pipeline import cmd_render
 from aftermovie.render.transitions import decide_transitions
-from aftermovie.score.scorer import build_plan
+from aftermovie.repos import PlanIdOpts, catalog_repo, plan_repo
+from aftermovie.score.scorer import _infer_clips_root, build_plan
 from aftermovie.score.song import analyze_song
-from aftermovie.repos import catalog_repo, plan_repo
 
 # Match the CLI: load the env file into the process env on import so render-
 # time code paths that read os.environ.get(...) (e.g. AUDIO_INTEREST_THRESHOLD)
@@ -36,7 +49,7 @@ from aftermovie.repos import catalog_repo, plan_repo
 # through `resolve_config(...)` per tool call, so MCP and CLI cannot diverge.
 load_env_file()
 
-mcp = FastMCP("aftermovie")
+mcp = _MCPServer("aftermovie")
 
 
 # ---- read-only tools -------------------------------------------------------
@@ -98,28 +111,61 @@ def analyze_folder(
     if not force_reanalyze and catalog_repo.get(folder) is not None:
         return {"job_id": None, "catalog_id": catalog_id, "cached": True}
 
-    files = discover_sources(folder, still_duration_s=still_duration_s,
-                             include_stills=include_stills)
-    if not files:
-        raise FileNotFoundError(
-            f"no usable files in {folder} "
-            f"(videos: {sorted(VIDEO_EXTS)}; stills: heic/jpg/png — toggle with include_stills)"
-        )
-
     def _work(cancel):
-        clips: list[dict[str, Any]] = []
-        warnings: list[str] = []
-        for f in files:
-            if cancel.is_set():
-                break
-            info = analyze_clip(f)
-            if info is None:
-                warnings.append(f"skipped {f.name}")
+        files = discover_sources(folder, still_duration_s=still_duration_s,
+                                 include_stills=include_stills)
+        if not files:
+            raise FileNotFoundError(
+                f"no usable files in {folder} "
+                f"(videos: {sorted(VIDEO_EXTS)}; stills: heic/jpg/png — toggle with include_stills)"
+            )
+        if cancel.is_set():
+            return {"catalog_id": catalog_id, "cancelled": True}
+
+        # Reuse per-clip analyze_cache and parallel worker pool just like CLI.
+        slots: list[dict[str, Any] | None] = [None] * len(files)
+        to_compute: list[tuple[int, Path]] = []
+        for idx, f in enumerate(files):
+            try:
+                key = analyze_cache.key_for(f)
+            except OSError:
+                to_compute.append((idx, f))
                 continue
-            clips.append(asdict(info))
+            hit = analyze_cache.get(key)
+            if hit is not None:
+                slots[idx] = hit
+            else:
+                to_compute.append((idx, f))
+
+        warnings: list[str] = []
+        if to_compute and not cancel.is_set():
+            n_workers = max(1, min(choose_max_workers(detect_chip()), len(to_compute)))
+            work_items = [
+                (str(p), str(_STILL_ORIGIN[str(p)]) if str(p) in _STILL_ORIGIN else None)
+                for _slot, p in to_compute
+            ]
+            results = parallel_analyze(
+                work_items, _analyze_clip_for_pool, max_workers=n_workers,
+            )
+            for (slot, f), info in zip(to_compute, results):
+                if info is None:
+                    warnings.append(f"skipped {f.name}")
+                    continue
+                slots[slot] = asdict(info)
+                try:
+                    analyze_cache.put(analyze_cache.key_for(f), info)
+                except OSError:
+                    pass
+
+        if cancel.is_set():
+            # Never persist a partial catalog on cancellation.
+            return {"catalog_id": catalog_id, "cancelled": True}
+
+        clips = [c for c in slots if c is not None]
+        groups = group_duplicates([(c["path"], c.get("phash")) for c in clips])
+        for c in clips:
+            c["duplicate_group"] = groups.get(c["path"])
         catalog = {"clips": clips, "folder": str(folder)}
-        # Use put(folder) so the catalog gets stamped with `_aftermovie.catalog_id`
-        # — keeps the on-disk shape consistent with the run_auto path.
         catalog_repo.put(folder, catalog)
         return {
             "catalog_id": catalog_id,
@@ -145,11 +191,16 @@ def propose_plan(
     transitions: str | None = None,
     titles: list[dict[str, Any]] | None = None,
     reframe: bool | None = None,
+    source_cap: int | None = None,
+    moments_per_source: int | None = None,
+    visual_dup_threshold: int | None = None,
+    burst_window_s: float | None = None,
+    chronological: bool | None = None,
+    strict_chronological: bool | None = None,
+    stabilize: bool | None = None,
+    preview: bool | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
-    # Resolve through the same precedence chain as the CLI: defaults -> env
-    # file -> theme bundle -> caller-supplied kwargs. None kwargs fall
-    # through to lower layers (so an MCP caller can lean on the env file).
     cfg = resolve_config(
         cli_overrides={
             "aspect": aspect,
@@ -158,14 +209,21 @@ def propose_plan(
             "transitions": transitions,
             "max_length": target_length_s,
             "no_reframe": (not reframe) if reframe is not None else None,
+            "source_cap": source_cap,
+            "moments_per_source": moments_per_source,
+            "visual_dup_threshold": visual_dup_threshold,
+            "burst_window_s": burst_window_s,
+            "chronological": chronological,
+            "strict_chronological": strict_chronological,
+            "stabilize": stabilize,
+            "preview": preview,
         },
         theme=theme,
     )
 
     catalog = catalog_repo.load(catalog_id)
-    song = analyze_song(Path(song_path).expanduser().resolve())
-    # `max_length=None` → fill the full Song (post-C1). The fallback ceiling
-    # only kicks in when the Song's duration came back as 0 (analyze failure).
+    song_resolved = Path(song_path).expanduser().resolve()
+    song = analyze_song(song_resolved)
     song_dur = float(song.get("duration_s") or 0.0)
     if cfg.max_length is None:
         target = song_dur if song_dur > 0 else float(DEFAULT_TARGET_LEN_S)
@@ -173,17 +231,36 @@ def propose_plan(
         target = min(song_dur if song_dur > 0 else float(DEFAULT_TARGET_LEN_S),
                      float(cfg.max_length))
 
+    folder_hint = catalog.get("folder")
+    clips_root = Path(folder_hint) if isinstance(folder_hint, str) else _infer_clips_root(catalog)
+    preferences = load_preferences(clips_root) if clips_root and clips_root.is_dir() else None
+
+    build_kwargs: dict[str, Any] = {
+        "pace": cfg.pace,
+        "source_cap": cfg.source_cap,
+        "chronological": cfg.chronological,
+        "burst_window_s": cfg.burst_window_s,
+        "hook": not cfg.strict_chronological,
+        "climax": not cfg.strict_chronological,
+        "preferences": preferences,
+        "moments_per_source": cfg.moments_per_source,
+        "stabilize": cfg.stabilize,
+    }
+    if cfg.visual_dup_threshold is not None:
+        build_kwargs["visual_dup_threshold"] = cfg.visual_dup_threshold
+
     entries = build_plan(catalog, song, target_len=target,
-                         no_speed_ramp=cfg.no_speed_ramp, pace=cfg.pace)
+                         no_speed_ramp=cfg.no_speed_ramp, **build_kwargs)
     if cfg.transitions in ("auto", "soft"):
         decide_transitions(entries, song, mode=cfg.transitions)
 
-    plan_id = plan_repo.id_for(catalog_id, Path(song_path), cfg.theme, target,
+    id_opts = PlanIdOpts(cfg.theme, target, cfg.aspect, seed=seed)
+    plan_id = plan_repo.id_for(catalog_id, song_resolved, cfg.theme, target,
                                cfg.aspect, seed)
     plan = {
         "plan_id": plan_id,
         "catalog_id": catalog_id,
-        "song": str(Path(song_path).expanduser().resolve()),
+        "song": str(song_resolved),
         "song_meta": song,
         "theme": cfg.theme or "cinematic",
         "target_length_s": target,
@@ -198,10 +275,12 @@ def propose_plan(
         "transitions": cfg.transitions,
         "titles": titles or [],
         "reframe": not cfg.no_reframe,
+        "preview": cfg.preview,
         "song_start_s": float(song["intro_end_s"]),
         "entries": entries,
     }
-    plan_repo.save_raw(plan_id, plan)
+    # Use put() so `_aftermovie.catalog_id` + `plan_id` are stamped (GUI /api/plan finds it).
+    plan_repo.put(catalog_id, song_resolved, id_opts, plan)
     sources = sorted({e["source"] for e in entries})
     return {
         "plan_id": plan_id,
@@ -216,24 +295,61 @@ def propose_plan(
 
 # ---- tweak ops -------------------------------------------------------------
 
+def _recompute_plan_timing(entries: list[dict[str, Any]]) -> None:
+    """Recompute monotonic `beat_time_s` and tail `fade_out_s` after edits."""
+    t = 0.0
+    for idx, e in enumerate(entries):
+        e["beat_time_s"] = round(t, 4)
+        dur = float(e.get("out_duration_s", max(0.2, float(e.get("end_s", 2.0)) - float(e.get("start_s", 0.0)))))
+        t += dur
+        if idx == len(entries) - 1:
+            e["fade_out_s"] = round(min(1.0, dur * 0.6), 3)
+        else:
+            e.pop("fade_out_s", None)
+
+
 @mcp.tool(description="Apply tweak operations to a plan; returns a new plan_id. "
-                      "Ops: {op:'exclude_source', source}, {op:'set', path, value}, "
+                      "Ops: {op:'exclude_source', source}, {op:'remove_entry', index}, "
+                      "{op:'reorder', from_index, to_index}, {op:'set', path, value}, "
                       "{op:'swap', beat_index, with_candidate_rank}, "
-                      "{op:'pin', beat_index, source, start_s, end_s}.")
+                      "{op:'pin', beat_index, source, start_s, end_s}, "
+                      "{op:'add_title', kind, text, duration_s?, at_s?}.")
 def tweak_plan(plan_id: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
     import copy
 
     plan = plan_repo.load(plan_id)
     new_plan = copy.deepcopy(plan)
     diff: list[str] = []
+    timing_dirty = False
 
     for op in ops:
         kind = op.get("op")
         if kind == "exclude_source":
             src = op["source"]
             before = len(new_plan["entries"])
-            new_plan["entries"] = [e for e in new_plan["entries"] if e["source"] != src]
+            new_plan["entries"] = [
+                e for e in new_plan["entries"]
+                if e.get("source") != src and e.get("origin_still") != src
+            ]
+            timing_dirty = True
             diff.append(f"excluded {src} ({before - len(new_plan['entries'])} cuts removed)")
+        elif kind == "remove_entry":
+            idx = int(op["index"])
+            if idx < 0 or idx >= len(new_plan["entries"]):
+                raise IndexError(f"entry index {idx} out of range")
+            removed = new_plan["entries"].pop(idx)
+            timing_dirty = True
+            diff.append(f"removed entry[{idx}] ({removed.get('source')})")
+        elif kind == "reorder":
+            src_i = int(op["from_index"])
+            dst_i = int(op["to_index"])
+            n_ent = len(new_plan["entries"])
+            if not (0 <= src_i < n_ent) or not (0 <= dst_i < n_ent):
+                raise IndexError(f"reorder indices ({src_i} -> {dst_i}) out of range for {n_ent} entries")
+            item = new_plan["entries"].pop(src_i)
+            new_plan["entries"].insert(dst_i, item)
+            timing_dirty = True
+            diff.append(f"moved entry {src_i} → {dst_i}")
         elif kind == "set":
             path = op["path"]
             value = op["value"]
@@ -243,12 +359,20 @@ def tweak_plan(plan_id: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
             idx = int(op["beat_index"])
             rank = int(op.get("with_candidate_rank", 1))
             _swap_at(new_plan, idx, rank)
+            timing_dirty = True
             diff.append(f"swapped entry[{idx}] with rank {rank}")
         elif kind == "pin":
             idx = int(op["beat_index"])
-            new_plan["entries"][idx]["source"] = op["source"]
-            new_plan["entries"][idx]["start_s"] = float(op["start_s"])
-            new_plan["entries"][idx]["end_s"] = float(op["end_s"])
+            if idx < 0 or idx >= len(new_plan["entries"]):
+                raise IndexError(f"entry index {idx} out of range")
+            e = new_plan["entries"][idx]
+            e["source"] = op["source"]
+            e["start_s"] = float(op["start_s"])
+            e["end_s"] = float(op["end_s"])
+            e["pinned"] = True
+            # Clear stale source-specific metadata from the replaced clip.
+            for stale_key in ("face_bboxes", "origin_still", "source_width", "source_height"):
+                e.pop(stale_key, None)
             diff.append(f"pinned entry[{idx}] to {op['source']}")
         elif kind == "add_title":
             new_plan.setdefault("titles", []).append({
@@ -261,12 +385,17 @@ def tweak_plan(plan_id: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             raise ValueError(f"unknown op: {kind}")
 
+    if timing_dirty and new_plan["entries"]:
+        _recompute_plan_timing(new_plan["entries"])
+
     # new id: derive from old id + ops payload
     import hashlib
     import json as _json
     seed = plan_id + _json.dumps(ops, sort_keys=True)
     new_id = hashlib.sha1(seed.encode()).hexdigest()[:12]
     new_plan["plan_id"] = new_id
+    if isinstance(new_plan.get("_aftermovie"), dict):
+        new_plan["_aftermovie"]["plan_id"] = new_id
     plan_repo.save_raw(new_id, new_plan)
     return {"plan_id": new_id, "diff": diff}
 
@@ -288,10 +417,12 @@ def _set_path(obj: dict[str, Any], path: str, value: Any) -> None:
 
 
 def _swap_at(plan: dict[str, Any], idx: int, rank: int) -> None:
-    """Replace entries[idx] with the rank-th highest-scoring entry from later in the plan."""
+    """Swap entries[idx] with the rank-th (1-based) highest-scoring other entry."""
     entries = plan["entries"]
-    if idx >= len(entries):
+    if idx < 0 or idx >= len(entries):
         raise IndexError(f"entry index {idx} out of range")
+    if rank < 1:
+        raise ValueError(f"rank must be >= 1, got {rank}")
     pool = sorted(
         ((i, e) for i, e in enumerate(entries) if i != idx),
         key=lambda kv: kv[1].get("score", 0),
@@ -299,7 +430,7 @@ def _swap_at(plan: dict[str, Any], idx: int, rank: int) -> None:
     )
     if not pool or rank > len(pool):
         raise ValueError(f"no entry of rank {rank} available to swap")
-    j, other = pool[rank - 1]
+    j, _other = pool[rank - 1]
     entries[idx], entries[j] = entries[j], entries[idx]
 
 
@@ -345,30 +476,38 @@ def render_plan(plan_id: str, output_path: str) -> dict[str, Any]:
 # ---- one-shot auto --------------------------------------------------------
 
 @mcp.tool(description="One-shot analyze → score → render for a clips folder + song. "
-                      "Same orchestration as the CLI's `aftermovie auto`. "
-                      "Returns a job_id; poll with get_job. Theme bundles override "
-                      "only the knobs the caller left at their built-in defaults.")
+                      "Same orchestration and env-file precedence as `aftermovie auto`. "
+                      "Returns a job_id; poll with get_job.")
 def auto(
     clips: str,
     song: str,
     output: str,
     theme: str | None = None,
-    aspect: str = "16:9",
-    res: str = "1920x1080",
-    fps: int = 30,
+    aspect: str | None = None,
+    res: str | None = None,
+    fps: int | None = None,
     max_length: float | None = None,
-    still_duration: float = 2.5,
-    no_stills: bool = False,
-    audio_mix: str = "ducked",
-    music_db: float = -8.0,
-    clip_db: float = -18.0,
-    pace: str = "medium",
-    transitions: str = "cut",
-    no_speed_ramp: bool = False,
-    no_reframe: bool = False,
+    still_duration: float | None = None,
+    no_stills: bool | None = None,
+    audio_mix: str | None = None,
+    music_db: float | None = None,
+    clip_db: float | None = None,
+    pace: str | None = None,
+    transitions: str | None = None,
+    no_speed_ramp: bool | None = None,
+    no_reframe: bool | None = None,
     lut: str | None = None,
     titles: str | None = None,
     title_text: str | None = None,
+    source_cap: int | None = None,
+    moments_per_source: int | None = None,
+    visual_dup_threshold: int | None = None,
+    burst_window_s: float | None = None,
+    chronological: bool | None = None,
+    strict_chronological: bool | None = None,
+    stabilize: bool | None = None,
+    preview: bool | None = None,
+    force_reanalyze: bool = False,
 ) -> dict[str, Any]:
     clips_path = Path(clips).expanduser().resolve()
     song_path = Path(song).expanduser().resolve()
@@ -378,25 +517,40 @@ def auto(
     if not song_path.is_file():
         raise FileNotFoundError(f"song not found: {song_path}")
 
-    opts = AutoOpts(
-        aspect=aspect,
-        res=res,
-        fps=fps,
-        max_length=max_length,
-        still_duration=still_duration,
-        no_stills=no_stills,
-        audio_mix=audio_mix,
-        music_db=music_db,
-        clip_db=clip_db,
-        pace=pace,
-        transitions=transitions,
-        no_speed_ramp=no_speed_ramp,
-        no_reframe=no_reframe,
-        lut=lut,
+    cfg = resolve_config(
+        cli_overrides={
+            "aspect": aspect,
+            "res": res,
+            "fps": fps,
+            "max_length": max_length,
+            "still_duration": still_duration,
+            "no_stills": no_stills,
+            "audio_mix": audio_mix,
+            "music_db": music_db,
+            "clip_db": clip_db,
+            "pace": pace,
+            "transitions": transitions,
+            "no_speed_ramp": no_speed_ramp,
+            "no_reframe": no_reframe,
+            "lut": lut,
+            "source_cap": source_cap,
+            "moments_per_source": moments_per_source,
+            "visual_dup_threshold": visual_dup_threshold,
+            "burst_window_s": burst_window_s,
+            "chronological": chronological,
+            "strict_chronological": strict_chronological,
+            "stabilize": stabilize,
+            "preview": preview,
+        },
         theme=theme,
-        titles=titles,
-        title_text=title_text,
     )
+    ns = argparse.Namespace(**asdict(cfg))
+    ns.titles = titles
+    ns.title_text = title_text
+    ns.force_reanalyze = force_reanalyze
+    opts = opts_from_namespace(ns)
+    opts.theme_resolved = True
+    opts.reveal = False
 
     def _work(cancel):
         run_auto(clips_path, song_path, output_path, opts)

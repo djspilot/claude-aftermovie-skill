@@ -7,7 +7,6 @@ defeats the point of exercising the real production path.
 """
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 

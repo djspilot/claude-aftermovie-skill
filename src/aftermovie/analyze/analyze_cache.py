@@ -48,6 +48,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -91,7 +92,7 @@ class AnalyzeCache:
     # Bump when the ANALYZER changes what it extracts (new ClipInfo fields,
     # different captured_at strategy, ...) so every stale entry misses and
     # re-analyzes — nobody remembers to --force-reanalyze.
-    SCHEMA_VERSION = 3  # v3: origin_still on materialized stills
+    SCHEMA_VERSION = 4  # v4: nested GPMF, silence-aligned audio, sub-IFD EXIF, HEIC quality
 
     def key_for(self, path: Path) -> str:
         """SHA1 over `schema | abs_path | mtime_ns | size`.
@@ -116,14 +117,20 @@ class AnalyzeCache:
         if not p.is_file():
             return None
         try:
-            return json.loads(p.read_text())
+            data = json.loads(p.read_text())
         except (OSError, ValueError):
             # Corrupt or unreadable cache entry — treat as miss. The next
             # `put` will overwrite it with a fresh, valid payload.
             return None
+        # Touch mtime so LRU eviction treats hits as recently used.
+        try:
+            os.utime(p, None)
+        except OSError:
+            pass
+        return data
 
     def put(self, key: str, info: Any) -> Path:
-        """Persist `info` (ClipInfo dataclass OR plain dict) under `key`.
+        """Atomically persist `info` (ClipInfo dataclass OR plain dict) under `key`.
 
         Touches `st_mtime` on insertion so the LRU eviction sweep can use
         it as a "last used" signal. Returns the on-disk path.
@@ -131,10 +138,18 @@ class AnalyzeCache:
         p = self.path_for_key(key)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(info) if is_dataclass(info) and not isinstance(info, type) else info
-        p.write_text(json.dumps(payload))
-        # Bump mtime AFTER write so the eviction sweep sees this entry as
-        # the most-recently-used. Without it, write order alone would
-        # determine eviction order on a busy run.
+        fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{key}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, p)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         os.utime(p, None)
         self._evict_if_over_cap()
         return p

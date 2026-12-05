@@ -58,10 +58,24 @@ def _get_embedder():
 
 
 def _embed_image_file(img_path: Path) -> list[float] | None:
-    """Embed a PNG/JPG on disk; None on any failure (never raises)."""
+    """Embed a still/frame on disk (including HEIC/HEIF via PIL); None on failure."""
     try:
         import mediapipe as mp
-        img = mp.Image.create_from_file(str(img_path))
+        if img_path.suffix.lower() in (".heic", ".heif"):
+            import numpy as np
+            from PIL import Image, ImageOps
+            try:
+                import pillow_heif  # type: ignore[import-not-found]
+                pillow_heif.register_heif_opener()
+            except ImportError:
+                pass
+            with Image.open(img_path) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((224, 224))
+                arr = np.asarray(im, dtype=np.uint8)
+            img = mp.Image(image_format=mp.ImageFormat.SRGB, data=arr)
+        else:
+            img = mp.Image.create_from_file(str(img_path))
         result = _get_embedder().embed(img)
         return [float(v) for v in result.embeddings[0].embedding]
     except Exception:
@@ -71,9 +85,9 @@ def _embed_image_file(img_path: Path) -> list[float] | None:
 def embed_for_clip(path: Path, origin_still: Path | None = None) -> list[float] | None:
     """L2-normalized embedding of a representative frame, or None.
 
-    Stills embed the original image (mediapipe reads png/jpg; HEIC and
-    other exotics fail gracefully to None). Videos embed their midpoint
-    frame via the same ffmpeg extraction the phash uses.
+    Stills embed the original image (including HEIC via PIL + pillow-heif).
+    Videos embed a 224x224 midpoint frame (matching MobileNetV3's native
+    input size instead of the 64x64 dHash thumbnail).
     """
     if not available():
         return None
@@ -82,7 +96,7 @@ def embed_for_clip(path: Path, origin_still: Path | None = None) -> list[float] 
     dur = _probe_duration(path)
     if dur is None:
         return None
-    tmp_png = _extract_frame_png(path, dur / 2.0)
+    tmp_png = _extract_frame_png(path, dur / 2.0, max_dim=224)
     if tmp_png is None:
         return None
     try:

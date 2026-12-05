@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -23,9 +24,12 @@ skip_no_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmp
 
 async def _run_tool(client, name: str, args: dict) -> dict:
     result = await client.call_tool(name, args)
-    # FastMCP wraps the return value; structured_content is the dict.
-    if result.structuredContent is not None:
-        return result.structuredContent
+    # mcp 2.x uses `structured_content`; mcp 1.x used `structuredContent`.
+    sc = getattr(result, "structured_content", None)
+    if sc is None:
+        sc = getattr(result, "structuredContent", None)
+    if sc is not None:
+        return sc
     # Fallback: parse the first text content block.
     for block in result.content:
         if getattr(block, "type", None) == "text":
@@ -33,10 +37,22 @@ async def _run_tool(client, name: str, args: dict) -> dict:
     return {}
 
 
-def _client_session(monkeypatch_data_dir: Path):
-    from mcp.shared.memory import create_connected_server_and_client_session
+@asynccontextmanager
+async def _client_session(monkeypatch_data_dir: Path):
+    """Connect an in-process MCP client to our server (supports mcp 1.x & 2.x)."""
     from aftermovie.mcp_server.server import mcp
-    return create_connected_server_and_client_session(mcp)
+
+    try:
+        from mcp.client import Client  # mcp >= 2.0
+    except ImportError:
+        from mcp.shared.memory import create_connected_server_and_client_session
+        async with create_connected_server_and_client_session(mcp) as client:
+            await client.initialize()
+            yield client
+        return
+
+    async with Client(mcp) as client:
+        yield client
 
 
 @skip_no_mcp
@@ -45,7 +61,6 @@ def test_list_themes_returns_four_themes(tmp_path: Path, monkeypatch):
 
     async def go():
         async with _client_session(tmp_path) as client:
-            await client.initialize()
             result = await _run_tool(client, "list_themes", {})
             names = [t["name"] for t in result["themes"]]
             assert set(names) == {"cinematic", "punchy", "chill", "nostalgic"}
@@ -68,8 +83,6 @@ def test_full_pipeline_via_mcp(tmp_path: Path, fixtures_dir: Path, tone: Path, m
 
     async def go():
         async with _client_session(tmp_path) as client:
-            await client.initialize()
-
             r = await _run_tool(client, "analyze_folder", {"path": str(clips_dir)})
             catalog_id = r["catalog_id"]
             job_id = r["job_id"]
@@ -137,8 +150,6 @@ def test_tweak_plan_exclude_source(tmp_path: Path, monkeypatch):
 
     async def go():
         async with _client_session(tmp_path) as client:
-            await client.initialize()
-
             r = await _run_tool(client, "tweak_plan", {
                 "plan_id": "abc123",
                 "ops": [{"op": "exclude_source", "source": "/a.mp4"}],

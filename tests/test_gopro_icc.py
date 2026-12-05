@@ -182,10 +182,6 @@ def test_copy_into_skips_when_dest_exists_with_matching_size(monkeypatch, tmp_pa
     # Seed a same-sized dest file for "GX010001.MP4".
     (dest / "GX010001.MP4").write_bytes(b"\x00" * 1024)
 
-    item_seed = [
-        # Manually build the cache the way list_in_range would.
-    ]
-
     icc_file = _StubFile("GX010001.MP4", "public.movie", datetime.now(), 1024)
     adapter._file_cache = {"GX010001.MP4": icc_file}
 

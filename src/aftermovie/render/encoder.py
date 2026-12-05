@@ -65,6 +65,14 @@ X264 = EncoderProfile(
     is_hardware=False,
 )
 
+X264_PREVIEW = EncoderProfile(
+    name="x264_preview",
+    video_args=["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"],
+    audio_args=["-c:a", "aac"],
+    pix_fmt="yuv420p",
+    is_hardware=False,
+)
+
 H264_VT = EncoderProfile(
     name="h264_vt",
     # `-realtime 0` lets the encoder spend time on rate control instead of
@@ -98,11 +106,33 @@ HEVC_VT = EncoderProfile(
     is_hardware=True,
 )
 
+H264_NVENC = EncoderProfile(
+    name="h264_nvenc",
+    video_args=["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0"],
+    audio_args=["-c:a", "aac"],
+    pix_fmt="yuv420p",
+    is_hardware=True,
+)
+
+HEVC_NVENC = EncoderProfile(
+    name="hevc_nvenc",
+    video_args=[
+        "-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0",
+        "-tag:v", "hvc1",
+    ],
+    audio_args=["-c:a", "aac"],
+    pix_fmt="yuv420p",
+    is_hardware=True,
+)
+
 
 _BY_NAME: dict[str, EncoderProfile] = {
     X264.name: X264,
+    X264_PREVIEW.name: X264_PREVIEW,
     H264_VT.name: H264_VT,
     HEVC_VT.name: HEVC_VT,
+    H264_NVENC.name: H264_NVENC,
+    HEVC_NVENC.name: HEVC_NVENC,
 }
 
 
@@ -183,47 +213,33 @@ def select_from_env(chip: ChipInfo) -> EncoderProfile:
 def hwaccel_input_flags(profile: EncoderProfile) -> list[str]:
     """Flags to prepend before each `-i <input>` when HW encode is in use.
 
-    Returning `[]` for SW profiles keeps the caller branch-free.
+    Omits `-hwaccel_output_format videotoolbox` so FFmpeg downloads hardware-
+    decoded frames to CPU automatically before CPU filters (scale/crop/lut3d)
+    without breaking `swscale` on GPU surfaces or SW-decoder fallback.
     """
     if not profile.is_hardware:
         return []
-    return [
-        "-hwaccel", "videotoolbox",
-        "-hwaccel_output_format", "videotoolbox",
-    ]
+    if profile.name.endswith("_vt"):
+        return ["-hwaccel", "videotoolbox"]
+    if profile.name.endswith("_nvenc"):
+        return ["-hwaccel", "cuda"]
+    return []
 
 
 def vfilter_input_shim(profile: EncoderProfile) -> str | None:
     """Filter prefix that ensures SW filters can touch decoded frames.
 
-    When `-hwaccel videotoolbox -hwaccel_output_format videotoolbox` is
-    active, ffmpeg may either (a) actually decode on VT and hand us a
-    hardware surface, or (b) silently fall back to a SW decoder (some
-    codecs / resolutions VT can't handle). The next filter in the chain
-    is a CPU `scale` / `crop`, which can't read a VT surface.
-
-    A bare `format=nv12` filter handles both cases: ffmpeg's automatic
-    `hwdownload` kicks in when the upstream frame is on the GPU, and
-    it's a no-op pixfmt conversion when the upstream frame is already
-    on the CPU.
-
-    Returns None for SW profiles.
+    Returns None for SW profiles; VT profiles normalize to `nv12` cleanly.
     """
     if not profile.is_hardware:
         return None
-    return "format=nv12"
+    if profile.name.endswith("_vt"):
+        return "format=nv12"
+    return None
 
 
 def vfilter_output_guard(profile: EncoderProfile) -> str | None:
-    """Trailing format step so VT encoders accept the filter-graph output.
-
-    VideoToolbox encoders reject some intermediate pixel formats produced
-    by `setpts` / `tpad` / `lut3d`. Re-asserting `yuv420p` at the tail of
-    the chain costs ~nothing and avoids "Filter ... not compatible with
-    the encoder" errors.
-
-    Returns None for SW profiles (libx264 handles arbitrary YUV inputs).
-    """
+    """Trailing format step so HW encoders accept the filter-graph output."""
     if not profile.is_hardware:
         return None
     return f"format={profile.pix_fmt}"
@@ -232,8 +248,11 @@ def vfilter_output_guard(profile: EncoderProfile) -> str | None:
 __all__ = [
     "EncoderProfile",
     "X264",
+    "X264_PREVIEW",
     "H264_VT",
     "HEVC_VT",
+    "H264_NVENC",
+    "HEVC_NVENC",
     "has_encoder",
     "hwaccel_input_flags",
     "select_default",

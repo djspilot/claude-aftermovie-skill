@@ -31,14 +31,23 @@ def _beat_gap_s(song_meta: dict[str, Any] | None) -> float:
     return 60.0 / bpm if bpm > 0 else 0.5
 
 
-def _fit_tdur(beats: float, beat_gap_s: float, entry: dict[str, Any]) -> float:
+def _fit_tdur(
+    beats: float,
+    beat_gap_s: float,
+    entry: dict[str, Any],
+    prev_entry: dict[str, Any] | None = None,
+) -> float:
     """Beat-count → seconds, clamped to absolute bounds and to a fraction of
-    the incoming entry's slot. May return < 0.05, which build_xfade_graph
-    treats as a hard cut — that's intentional for very tight slots."""
+    both the incoming AND preceding entry's slots so xfade never overlaps past
+    the start of a short predecessor."""
     tdur = max(_TDUR_MIN_S, min(beats * beat_gap_s, _TDUR_MAX_S))
     slot = float(entry.get("out_duration_s") or 0.0)
     if slot > 0:
         tdur = min(tdur, _MAX_SLOT_FRACTION * slot)
+    if prev_entry is not None:
+        prev_slot = float(prev_entry.get("out_duration_s") or 0.0)
+        if prev_slot > 0:
+            tdur = min(tdur, _MAX_SLOT_FRACTION * prev_slot)
     return tdur
 
 # Every input to xfade must share time_base, frame rate, pixel format, and SAR.
@@ -93,10 +102,13 @@ def decide_transitions(entries: list[dict[str, Any]],
     for i in marks:
         entries[i]["transition_in"] = {
             "kind": "crossfade",
-            "duration_s": _fit_tdur(0.4, beat_gap, entries[i]),
+            "duration_s": _fit_tdur(0.4, beat_gap, entries[i],
+                                    entries[i - 1] if i > 0 else None),
         }
 
     # Whip on the highest-scoring entry in each 8-cut block, max 3 whips total.
+    # Avoid whips on static stills (origin_still present): use a soft crossfade
+    # instead so photos don't get harsh horizontal wipe artifacts.
     whips = 0
     for block_start in range(0, n, 8):
         if whips >= 3:
@@ -107,10 +119,17 @@ def decide_transitions(entries: list[dict[str, Any]],
         best_i, best_e = max(block, key=lambda kv: kv[1].get("score", 0))
         if best_i == 0:
             continue  # nothing to transition INTO at index 0
+        prev_e = entries[best_i - 1]
+        if best_e.get("origin_still") or prev_e.get("origin_still"):
+            entries[best_i]["transition_in"] = {
+                "kind": "crossfade",
+                "duration_s": _fit_tdur(0.5, beat_gap, best_e, prev_e),
+            }
+            continue
         direction = "wipeleft" if best_i % 2 == 0 else "wiperight"
         entries[best_i]["transition_in"] = {
             "kind": "whip",
-            "duration_s": _fit_tdur(0.5, beat_gap, entries[best_i]),
+            "duration_s": _fit_tdur(0.5, beat_gap, best_e, prev_e),
             "direction": direction,
         }
         whips += 1
@@ -139,7 +158,9 @@ def _decide_soft(entries: list[dict[str, Any]],
     top_score = scores[top_idx] if scores else 0.0
 
     entries[0]["transition_in"] = {"kind": "cut", "duration_s": 0.0}
-    for e in entries[1:]:
+    for idx_e in range(1, len(entries)):
+        e = entries[idx_e]
+        prev_e = entries[idx_e - 1]
         beat_t = float(e.get("beat_time_s", 0.0))
         score = float(e.get("score", 0))
         reasons = set(e.get("reasons", []) or [])
@@ -167,8 +188,7 @@ def _decide_soft(entries: list[dict[str, Any]],
         # old fixed seconds at 120 BPM — the user kept asking for slower
         # transitions, so the calm end stays breathy. On fast tracks these
         # now shrink with the beat instead of smearing across it, and
-        # _fit_tdur additionally caps each fade to 40% of the incoming slot
-        # so a dissolve can never swallow a tight drop cut.
+        # _fit_tdur additionally caps each fade to 40% of both adjacent slots.
         if on_downbeat and e_val >= 0.6:
             beats = 1.3   # structural-beat marker (0.65s @ 120 BPM)
         elif e_val < 0.35:
@@ -179,12 +199,16 @@ def _decide_soft(entries: list[dict[str, Any]],
             beats = 0.9   # default mid-tempo (0.45s @ 120 BPM)
         e["transition_in"] = {
             "kind": "crossfade",
-            "duration_s": _fit_tdur(beats, beat_gap, e),
+            "duration_s": _fit_tdur(beats, beat_gap, e, prev_e),
         }
 
 
 def has_non_cut(entries: list[dict[str, Any]]) -> bool:
-    return any(e.get("transition_in", {}).get("kind", "cut") != "cut" for e in entries)
+    # Ignore entries[0] — nothing transitions INTO the first clip.
+    return any(
+        ((e.get("transition_in") or {}).get("kind") or "cut") != "cut"
+        for e in entries[1:]
+    )
 
 
 def build_xfade_graph(n_inputs: int, durations: list[float],
@@ -221,9 +245,9 @@ def build_xfade_graph(n_inputs: int, durations: list[float],
     segments: list[list[int]] = [[0]]
     transitions: list[dict[str, Any]] = []
     for i in range(1, n_inputs):
-        t = entries[i].get("transition_in", {"kind": "cut", "duration_s": 0.0})
-        kind = t.get("kind", "cut")
-        tdur = float(t.get("duration_s", 0.0))
+        t = entries[i].get("transition_in") or {"kind": "cut", "duration_s": 0.0}
+        kind = t.get("kind") or "cut"
+        tdur = float(t.get("duration_s") or 0.0)
         if kind != "cut" and tdur >= 0.05:
             segments.append([i])
             transitions.append({"kind": kind, "duration_s": tdur,

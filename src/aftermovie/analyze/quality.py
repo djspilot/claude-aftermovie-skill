@@ -104,6 +104,31 @@ def exposure_per_second(path: Path, duration: float, fps: float) -> list[float]:
     return out
 
 
+def _load_grayscale_image(path: Path):
+    """Load `path` as a 2D uint8 grayscale numpy array, supporting HEIC/HEIF via PIL."""
+    cv2 = _CV2.require()
+    if cv2 is None:
+        return None
+    if path.suffix.lower() not in (".heic", ".heif"):
+        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if img is not None:
+            return img
+    # Fallback via PIL + pillow_heif (handles HEIC/HEIF and non-ASCII paths).
+    try:
+        import numpy as np
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif  # type: ignore[import-not-found]
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("L")
+            return np.asarray(im, dtype=np.uint8)
+    except Exception:
+        return None
+
+
 def sharpness_for_image(path: Path) -> float | None:
     """Single sharpness value for a still image, scaled into [0, 1].
 
@@ -114,7 +139,7 @@ def sharpness_for_image(path: Path) -> float | None:
     cv2 = _CV2.require()
     if cv2 is None:
         return None
-    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    img = _load_grayscale_image(path)
     if img is None:
         return None
     var = float(cv2.Laplacian(img, cv2.CV_64F).var())
@@ -124,10 +149,7 @@ def sharpness_for_image(path: Path) -> float | None:
 
 def exposure_for_image(path: Path) -> float | None:
     """Single mean-luminance value for a still image in [0, 1]. None if cv2 missing."""
-    cv2 = _CV2.require()
-    if cv2 is None:
-        return None
-    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    img = _load_grayscale_image(path)
     if img is None:
         return None
     return float(img.mean()) / 255.0

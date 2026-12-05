@@ -16,7 +16,8 @@ def measure_motion_energy(path: Path, duration: float) -> list[float]:
     cmd = [
         "ffmpeg", "-v", "error",
         "-i", str(path),
-        "-vf", "fps=2,signalstats,metadata=mode=print:file=-",
+        "-an",
+        "-vf", "fps=2,scale=320:-2,signalstats,metadata=mode=print:file=-",
         "-f", "null", "-",
     ]
     try:

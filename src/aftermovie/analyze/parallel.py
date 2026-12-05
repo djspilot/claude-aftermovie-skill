@@ -114,12 +114,17 @@ def choose_max_workers(
 def _build_executor(max_workers: int):
     """Prefer ProcessPoolExecutor, fall back to ThreadPoolExecutor.
 
-    The fallback keeps the analyze stage functional in sandboxed
-    environments where `fork`/`spawn` is restricted; thread-based
-    parallelism still helps because every analyzer spends most of its
-    time in ffmpeg / cv2 / mediapipe C code that releases the GIL.
+    When called from a multi-threaded process (MCP server, select web GUI),
+    use the `spawn` start method to avoid `os.fork()` deadlocks and Python
+    3.12+ deprecation warnings. In single-threaded CLI runs, keep the
+    platform default (`fork` on Linux, `spawn` on macOS) for low startup latency.
     """
+    import multiprocessing
+    import threading
     try:
+        if threading.active_count() > 1:
+            ctx = multiprocessing.get_context("spawn")
+            return ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx)
         return ProcessPoolExecutor(max_workers=max_workers)
     except (OSError, RuntimeError, ValueError):
         return ThreadPoolExecutor(max_workers=max_workers)
@@ -176,6 +181,7 @@ def parallel_analyze(
             fut = ex.submit(analyze_fn, it)
             future_to_slot[fut] = (idx, it)
 
+        completed = 0
         for fut in as_completed(future_to_slot):
             slot_idx, item = future_to_slot[fut]
             try:
@@ -184,9 +190,10 @@ def parallel_analyze(
                 log(f"  ! analyze worker failed for {_item_label(item)}: {exc}")
                 info = None
             results[slot_idx] = info
+            completed += 1
             if progress_cb is not None:
                 elapsed = time.time() - submit_times.get(slot_idx, time.time())
-                progress_cb(slot_idx + 1, n, item, elapsed)
+                progress_cb(completed, n, item, elapsed)
 
     return results
 

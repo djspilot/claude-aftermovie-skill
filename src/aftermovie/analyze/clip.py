@@ -64,7 +64,11 @@ def analyze_clip(path: Path, origin_still: Path | None = None) -> ClipInfo | Non
     except subprocess.CalledProcessError:
         log(f"  skip (probe failed): {path.name}")
         return None
-    duration = float(info.get("format", {}).get("duration", 0))
+    try:
+        duration = float(info.get("format", {}).get("duration", 0))
+    except (TypeError, ValueError):
+        log(f"  skip (invalid duration): {path.name}")
+        return None
     if duration < 0.3:
         log(f"  skip (too short): {path.name}")
         return None
@@ -89,32 +93,49 @@ def analyze_clip(path: Path, origin_still: Path | None = None) -> ClipInfo | Non
             break
     else:
         rot_tag = (vstream.get("tags") or {}).get("rotate")
-        if rot_tag and int(rot_tag) % 180 == 90:
-            width, height = height, width
+        if rot_tag:
+            try:
+                if int(round(float(rot_tag))) % 180 == 90:
+                    width, height = height, width
+            except (TypeError, ValueError):
+                pass
 
     is_short_form = duration < 4.0
+    if origin_still is None:
+        origin_still = _STILL_ORIGIN.get(str(path))
+    n_sec = max(1, int(duration))
 
-    hilights = read_hilight_tags(path)
-    gpmf_blob = extract_gpmf_track(path)
-    has_gpmf = gpmf_blob is not None and len(gpmf_blob) > 100
-    motion = parse_gpmf_motion(gpmf_blob) if has_gpmf else {"accl_mag": [], "gyro_mag": [], "gps_speed": []}
+    if origin_still is not None:
+        # Synthetic materialized still MP4s never carry GoPro telemetry,
+        # HiLight atoms, or audio tracks — skip those 4 redundant passes.
+        hilights = []
+        has_gpmf = False
+        motion = {"accl_mag": [], "gyro_mag": [], "gps_speed": []}
+        log(f"  {origin_still.name}  (still {duration:.1f}s)")
+        motion_energy = [0.0] * n_sec
+        audio_energy = [0.0] * n_sec
+        voice_energy = [0.0] * n_sec
+    else:
+        hilights = read_hilight_tags(path)
+        gpmf_blob = extract_gpmf_track(path)
+        has_gpmf = gpmf_blob is not None and len(gpmf_blob) > 100
+        motion = (
+            parse_gpmf_motion(gpmf_blob)
+            if has_gpmf
+            else {"accl_mag": [], "gyro_mag": [], "gps_speed": []}
+        )
+        log(f"  {path.name}  ({duration:.1f}s, {fps:.0f}fps"
+            f"{', GPMF' if has_gpmf else ''}"
+            f"{', ' + str(len(hilights)) + ' hilights' if hilights else ''})")
+        motion_energy = measure_motion_energy(path, duration)
+        audio_energy = measure_audio_energy(path, duration)
+        voice_energy = measure_voice_energy(path, duration)
 
-    log(f"  {path.name}  ({duration:.1f}s, {fps:.0f}fps"
-        f"{', GPMF' if has_gpmf else ''}"
-        f"{', ' + str(len(hilights)) + ' hilights' if hilights else ''})")
-
-    motion_energy = measure_motion_energy(path, duration)
-    audio_energy = measure_audio_energy(path, duration)
-    voice_energy = measure_voice_energy(path, duration)
     face_bboxes: list[dict | None] = (
         detect_per_second(path, duration) if faces_available() else []
     )
-    if origin_still is None:
-        origin_still = _STILL_ORIGIN.get(str(path))
     if origin_still is not None:
         # Stills are sampled from the original image, not the synthetic mp4.
-        # Single-element lists by convention — the renderer treats stills as
-        # one big "second" of constant quality.
         s_val = sharpness_for_image(origin_still)
         e_val = exposure_for_image(origin_still)
         sharpness = [s_val] if s_val is not None else []
@@ -218,11 +239,9 @@ def discover_sources(folder: Path, still_duration_s: float = DEFAULT_STILL_DURAT
     )
     sources: list[Path] = list(videos)
     if include_stills:
-        live_movs, stills, orphan_markers = find_live_photos_and_stills(folder)
-        # Drop Live-Photo MOVs whose original HEIC was excluded by the user.
-        # The MOV path is the cached extracted file (under ~/.skills-data/...)
-        # so we filter on stills/MOV pair-stem: if either the source HEIC
-        # path or the extracted MOV path is listed, both are skipped.
+        live_movs, stills, orphan_markers = find_live_photos_and_stills(
+            folder, filter_fn=selection_filter,
+        )
         live_movs = [m for m in live_movs if selection_filter(m)]
         stills = [s for s in stills if selection_filter(s)]
         if live_movs:
@@ -240,11 +259,15 @@ def discover_sources(folder: Path, still_duration_s: float = DEFAULT_STILL_DURAT
             # Banned stills never pair — a duo can't be half-banned; they
             # stay single so the scorer's ban check can drop them cleanly.
             from aftermovie.analyze.preferences import load_preferences
-            banned = {str(p) for p in
-                      (load_preferences(folder).get("banned") or [])}
+            raw_banned = load_preferences(folder).get("banned") or []
+            banned = {str(p) for p in raw_banned} | {
+                str(Path(p).resolve()) for p in raw_banned if isinstance(p, str)
+            }
+            def _is_still_banned(p: Path) -> bool:
+                return str(p) in banned or str(p.resolve()) in banned
             duos, singles = pair_portrait_stills(
-                [s for s in stills if str(s) not in banned])
-            singles.extend(s for s in stills if str(s) in banned)
+                [s for s in stills if not _is_still_banned(s)])
+            singles.extend(s for s in stills if _is_still_banned(s))
             log(f"Materializing {len(stills)} stills "
                 f"({len(duos)} portrait pair(s), {len(singles)} single(s), "
                 f"{still_duration_s}s each)...")

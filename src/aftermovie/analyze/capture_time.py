@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 # `...-2026-04-08-08-43-11.ext` (WhatsApp "export chat" style, full moment).
@@ -63,8 +63,8 @@ def _from_ffprobe(path: Path) -> float | None:
         if ct.endswith("Z"):
             ct = ct[:-1] + "+00:00"
         return datetime.fromisoformat(ct).timestamp()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-            json.JSONDecodeError, ValueError, KeyError):
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, KeyError):
         return None
 
 
@@ -80,14 +80,28 @@ def _from_pil_exif(path: Path) -> float | None:
             exif = img.getexif() if hasattr(img, "getexif") else None
             if not exif:
                 return None
-            # Tag 36867 = DateTimeOriginal; 36868 = DateTimeDigitized; 306 = DateTime.
-            for tag in (36867, 36868, 306):
-                raw = exif.get(tag)
-                if not raw:
+            # DateTimeOriginal (36867) and DateTimeDigitized (36868) live in
+            # the Exif sub-IFD (0x8769) under Pillow's getexif(); IFD0 only
+            # carries DateTime (306). Check the Exif sub-IFD first, then IFD0.
+            sub_ifd = exif.get_ifd(0x8769) if hasattr(exif, "get_ifd") else {}
+            offset_raw = sub_ifd.get(36881) if isinstance(sub_ifd, dict) else None
+            for src_ifd, tag in (
+                (sub_ifd, 36867), (sub_ifd, 36868),
+                (exif, 36867), (exif, 36868), (exif, 306),
+            ):
+                if not isinstance(src_ifd, dict) and not hasattr(src_ifd, "get"):
                     continue
-                # EXIF format: 'YYYY:MM:DD HH:MM:SS', no timezone — assume local.
+                raw = src_ifd.get(tag)
+                if not raw or not isinstance(raw, str):
+                    continue
+                # EXIF format: 'YYYY:MM:DD HH:MM:SS' (optionally with offset).
                 try:
-                    return datetime.strptime(raw, "%Y:%m:%d %H:%M:%S").timestamp()
+                    dt = datetime.strptime(raw.strip(), "%Y:%m:%d %H:%M:%S")
+                    if isinstance(offset_raw, str) and re.fullmatch(r"[+-]\d{2}:\d{2}", offset_raw.strip()):
+                        dt = datetime.fromisoformat(
+                            dt.strftime("%Y-%m-%dT%H:%M:%S") + offset_raw.strip()
+                        )
+                    return dt.timestamp()
                 except ValueError:
                     continue
     except (OSError, ValueError, ImportError):
@@ -110,14 +124,20 @@ def captured_at_for(path: Path) -> float | None:
         t = _from_pil_exif(path)
         if t is not None:
             return t
-    if is_video:
         t = _from_ffprobe(path)
         if t is not None:
             return t
-    # Cross-try the other strategy in case the file lies about its extension.
-    t = _from_pil_exif(path) or _from_ffprobe(path)
-    if t is not None:
-        return t
+    elif is_video:
+        t = _from_ffprobe(path)
+        if t is not None:
+            return t
+        t = _from_pil_exif(path)
+        if t is not None:
+            return t
+    else:
+        t = _from_pil_exif(path) or _from_ffprobe(path)
+        if t is not None:
+            return t
     # Embedded metadata stripped (WhatsApp does this) — the filename often
     # still carries the moment.
     t = _from_filename(path)

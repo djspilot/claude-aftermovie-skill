@@ -94,7 +94,7 @@ AFTERMOVIE_RES=1920x1080              # 1920x1080 | 3840x2160 | 1080x1920
 AFTERMOVIE_FPS=30
 
 # ---- Length ----
-# AFTERMOVIE_MAX_LENGTH=90            # blank = song length, capped 90s
+# AFTERMOVIE_MAX_LENGTH=90            # blank = full song duration (no cap)
 AFTERMOVIE_STILL_DURATION=2.5         # seconds per HEIC/JPG photo (Ken Burns)
 
 # ---- Audio ----

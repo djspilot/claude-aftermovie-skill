@@ -8,14 +8,12 @@ eviction bound — the three invariants the production caller relies on.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 import pytest
 
 from aftermovie import config
-from aftermovie.analyze import analyze_cache as analyze_cache_mod
 from aftermovie.analyze.analyze_cache import AnalyzeCache
 from aftermovie.types import ClipInfo
 

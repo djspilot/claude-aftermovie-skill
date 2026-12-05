@@ -204,7 +204,8 @@ def build_overlay_chain(input_label: str, title_inputs: list[tuple[int, dict]],
                         out_label: str = "v_titled") -> str:
     """
     Build the filter_complex segment that overlays each title PNG on top of
-    `input_label` and produces `out_label`.
+    `input_label` with smooth alpha fade-in/fade-out and a gentle drift-up
+    entrance, producing `out_label`.
 
     title_inputs is a list of (ffmpeg_input_index, title_dict). Each title
     dict contains kind, text, start_s, duration_s.
@@ -214,12 +215,25 @@ def build_overlay_chain(input_label: str, title_inputs: list[tuple[int, dict]],
     parts = []
     cur = input_label
     for n, (idx, t) in enumerate(title_inputs):
-        start = t["start_s"]
-        end = start + t["duration_s"]
+        start = float(t["start_s"])
+        dur = max(0.4, float(t["duration_s"]))
+        end = start + dur
+        fade_in = min(0.35, dur * 0.25)
+        fade_out = min(0.45, dur * 0.30)
+        fade_out_st = max(start + fade_in, end - fade_out)
+        t_label = f"t_anim_{n}"
         next_label = f"v_t{n}" if n < len(title_inputs) - 1 else out_label
         enable = f"between(t,{start:.3f},{end:.3f})"
+        # Smooth alpha fade-in/out so titles breathe on/off instead of snapping.
         parts.append(
-            f"[{cur}][{idx}:v]overlay=enable='{enable}':x=0:y=0[{next_label}]"
+            f"[{idx}:v]format=rgba,"
+            f"fade=t=in:st={start:.3f}:d={fade_in:.3f}:alpha=1,"
+            f"fade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}:alpha=1[{t_label}]"
+        )
+        # Subtle 10px quadratic ease-out drift-up during the entrance fade.
+        y_expr = f"10*pow(max(0,1-(t-{start:.3f})/{fade_in:.3f}),2)"
+        parts.append(
+            f"[{cur}][{t_label}]overlay=enable='{enable}':x=0:y='{y_expr}':shortest=1[{next_label}]"
         )
         cur = next_label
     return ";".join(parts)

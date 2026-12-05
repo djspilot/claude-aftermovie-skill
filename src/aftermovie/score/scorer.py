@@ -710,6 +710,236 @@ DIVERSITY_SIMILAR_BITS = 16
 DIVERSITY_PENALTY = 2.0
 
 
+def _slot_human_fit(c: Candidate, gap_s: float) -> float:
+    """Small slot-duration affinity so human laughs/voices land on breathing slots.
+
+    - Cheers/laughs (`audio_peak`) and close-up portraits (`face_closeup`) read
+      far better on slots >= 1.35s than on rapid-fire <0.95s flashes.
+    - Pure visual action flashes fit short slots cleanly without chopping speech.
+    """
+    reasons = set(c.reasons or ())
+    if gap_s >= 1.35:
+        if "audio_peak" in reasons or "face_closeup" in reasons:
+            return 0.35
+    elif gap_s < 0.95:
+        if "audio_peak" in reasons:
+            return -0.30
+    return 0.0
+
+
+def _reanchor_window_to_peak(
+    pick: Candidate,
+    src_clip: dict[str, Any],
+    src_time_needed: float,
+) -> None:
+    """Center the clip's source window around its true human/action peak (~42% in).
+
+    Candidate windows are integer-second aligned, so a HiLight tap, laugh/cheer,
+    jump impact, or close-up smile can sit right at the edge and get chopped off.
+    Anchoring the peak ~40-45% into the slot gives a beat of setup, the peak
+    itself, and the aftermath/reaction.
+    """
+    if src_time_needed <= 0:
+        return
+    src_dur = float(src_clip.get("duration_s", pick.end_s) or pick.end_s)
+    reasons = set(pick.reasons or ())
+    peak_t: float | None = None
+    anchor_frac = 0.42
+
+    if "hilight_tag" in reasons:
+        in_win = [
+            t / 1000.0
+            for t in (src_clip.get("hilight_tags_ms") or [])
+            if pick.start_s <= t / 1000.0 <= pick.end_s
+        ]
+        if in_win:
+            peak_t = in_win[0]
+            anchor_frac = 0.40
+    elif "audio_peak" in reasons:
+        audio = src_clip.get("audio_energy") or []
+        s0, s1 = int(pick.start_s), max(int(pick.start_s) + 1, int(math.ceil(pick.end_s)))
+        seg = audio[s0:s1]
+        if seg:
+            best_off = max(range(len(seg)), key=lambda i: float(seg[i]))
+            peak_t = float(s0 + best_off) + 0.5
+            anchor_frac = 0.42
+    elif "high_accel_jump" in reasons or "moderate_accel" in reasons:
+        accl = src_clip.get("accl_peaks") or []
+        s0, s1 = int(pick.start_s), max(int(pick.start_s) + 1, int(math.ceil(pick.end_s)))
+        seg = accl[s0:s1]
+        if seg:
+            best_off = max(range(len(seg)), key=lambda i: float(seg[i]))
+            peak_t = float(s0 + best_off) + 0.5
+            anchor_frac = 0.45
+    elif "face_closeup" in reasons or "face_present" in reasons:
+        faces = src_clip.get("face_bboxes") or []
+        s0, s1 = int(pick.start_s), max(int(pick.start_s) + 1, int(math.ceil(pick.end_s)))
+        best_prom = -1.0
+        best_idx: int | None = None
+        for idx in range(s0, min(s1, len(faces))):
+            f = faces[idx]
+            if not f:
+                continue
+            p = (
+                float(f["prominence"])
+                if isinstance(f.get("prominence"), (int, float))
+                else (face_prominence(f) or 0.5)
+            )
+            if p > best_prom:
+                best_prom = p
+                best_idx = idx
+        if best_idx is not None:
+            peak_t = float(best_idx) + 0.5
+            anchor_frac = 0.45
+
+    if peak_t is not None:
+        new_start = peak_t - anchor_frac * src_time_needed
+        pick.start_s = max(0.0, min(new_start, max(0.0, src_dur - src_time_needed)))
+
+
+def _is_face_pick(pick: Candidate) -> bool:
+    reasons = set(pick.reasons or ())
+    return bool(reasons & {"face_closeup", "face_present"})
+
+
+def _is_still_pick(pick: Candidate, by_source: dict[str, dict[str, Any]]) -> bool:
+    src = by_source.get(pick.source) or {}
+    return bool(src.get("origin_still"))
+
+
+def _outro_warmth_score(pick: Candidate, by_source: dict[str, dict[str, Any]]) -> float:
+    """Rank candidates for the final closing shot (fade-to-black breath).
+
+    Humans remember how an aftermovie ends: a smiling face, a starred favorite,
+    or a calm, sharp scenic shot lands far warmer than a shaky blur.
+    """
+    reasons = set(pick.reasons or ())
+    s = float(pick.score) * 0.25
+    if "face_closeup" in reasons:
+        s += 3.0
+    elif "face_present" in reasons:
+        s += 2.0
+    if "user_favorite" in reasons:
+        s += 1.5
+    if "blurry" in reasons:
+        s -= 2.5
+    if "poor_exposure" in reasons:
+        s -= 2.0
+    src = by_source.get(pick.source) or {}
+    motion = src.get("motion_energy") or []
+    if motion:
+        s0, s1 = int(pick.start_s), max(int(pick.start_s) + 1, int(math.ceil(pick.end_s)))
+        seg = motion[s0:s1] or motion
+        mean_m = sum(float(v) for v in seg) / max(len(seg), 1)
+        if mean_m < 0.55:
+            s += 0.6  # calm closing breath
+    return s
+
+
+def _smooth_human_rhythm(
+    body: list[Candidate],
+    by_source: dict[str, dict[str, Any]],
+) -> list[Candidate]:
+    """Gently break up monotonous still runs and long face-less stretches.
+
+    Uses small local swaps (lookahead <= 4) so chronological narrative order is
+    preserved while keeping the visual rhythm alive:
+      1. Never stack >2 static stills in a row when a native video sits nearby.
+      2. After 4 consecutive non-face shots, pull a nearby face shot forward
+         slightly so people remain woven naturally through the scenery.
+    """
+    if len(body) < 4:
+        return list(body)
+    items = list(body)
+
+    # Pass 1: anti-slideshow guard (max 2 consecutive stills when video nearby).
+    still_run = 0
+    for i in range(len(items)):
+        if _is_still_pick(items[i], by_source):
+            still_run += 1
+            if still_run >= 3:
+                for j in range(i + 1, min(len(items), i + 5)):
+                    if not _is_still_pick(items[j], by_source):
+                        items[i], items[j] = items[j], items[i]
+                        still_run = 0
+                        break
+        else:
+            still_run = 0
+
+    # Pass 2: people-vs-scenery breathing (avoid 4+ scenery shots with a face right behind).
+    no_face_run = 0
+    for i in range(len(items)):
+        if _is_face_pick(items[i]):
+            no_face_run = 0
+        else:
+            no_face_run += 1
+            if no_face_run >= 4:
+                for j in range(i + 1, min(len(items), i + 4)):
+                    if _is_face_pick(items[j]):
+                        items[i], items[j] = items[j], items[i]
+                        no_face_run = 0
+                        break
+
+    return items
+
+
+def _arrange_human_arc(
+    sorted_picks: list[Candidate],
+    by_source: dict[str, dict[str, Any]],
+    *,
+    hook: bool,
+    climax: bool,
+) -> list[Candidate]:
+    """Arrange chronological picks into a human storytelling arc:
+
+      1. Hook (best peak shot at index 0) — grabs attention immediately.
+      2. Chronological body with gentle rhythm smoothing (anti-slideshow + people balance).
+      3. Ascending climax build-up (rises toward the peak instead of decaying).
+      4. Warm human outro shot (face / favorite / calm frame for the fade-to-black).
+    """
+    n = len(sorted_picks)
+    if n < 8 or (not hook and not climax):
+        return list(sorted_picks)
+
+    by_score = sorted(sorted_picks, key=lambda p: p.score, reverse=True)
+    hook_pick = by_score[0] if hook else None
+    remaining = [p for p in by_score if p is not hook_pick]
+
+    outro_pick: Candidate | None = None
+    climax_tail: list[Candidate] = []
+    if climax and remaining:
+        climax_n = max(1, n // 4)
+        # Pick the warmest human closing shot for the final fade-to-black slot.
+        # Only pull from remaining (never steals the hook).
+        if climax_n >= 2 and len(remaining) >= 2:
+            outro_pick = max(remaining, key=lambda p: _outro_warmth_score(p, by_source))
+            climax_pool = [p for p in remaining if p is not outro_pick]
+            # Order climax build ASCENDING by score so energy rises into the finale!
+            climax_tail = list(reversed(climax_pool[: max(1, climax_n - 1)]))
+        else:
+            climax_tail = list(reversed(remaining[:climax_n]))
+
+    reserved_ids = {id(p) for p in climax_tail}
+    if hook_pick is not None:
+        reserved_ids.add(id(hook_pick))
+    if outro_pick is not None:
+        reserved_ids.add(id(outro_pick))
+
+    body = [p for p in sorted_picks if id(p) not in reserved_ids]
+    body = _smooth_human_rhythm(body, by_source)
+
+    new_order = (
+        ([hook_pick] if hook_pick is not None else [])
+        + body
+        + climax_tail
+        + ([outro_pick] if outro_pick is not None else [])
+    )
+    if len(new_order) < n:
+        used = {id(p) for p in new_order}
+        new_order += [p for p in sorted_picks if id(p) not in used]
+    return new_order[:n]
+
+
 def allocate_candidates(candidates: list[Candidate],
                         cut_points: list[float],
                         source_cap: int = 3,
@@ -829,7 +1059,7 @@ def allocate_candidates(candidates: list[Candidate],
                     continue
                 if used_sources.get(c.source, 0) >= _cap_for(c.source):
                     continue
-                s = _section_picker_score(c, kind) - _diversity_penalty(c)
+                s = _section_picker_score(c, kind) + _slot_human_fit(c, gap) - _diversity_penalty(c)
                 if best is None or s > best[0]:
                     best = (s, c)
             if best is not None:
@@ -1187,32 +1417,10 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
 
         beats = [b for b, _ in picks]
         sorted_picks = sorted([p for _, p in picks], key=_captured)
-        n = len(sorted_picks)
-        # Skip the trailer arc on very short plans (<8 cuts) — the curve has
-        # no room to breathe and ends up dropping entries.
-        if n < 8 or (not hook and not climax):
-            picks = list(zip(beats, sorted_picks))
-        else:
-            by_score = sorted([p for _, p in picks],
-                              key=lambda p: p.score, reverse=True)
-            climax_n = max(1, n // 4) if climax else 0
-            hook_pick = by_score[0] if hook else None
-            # Hook is removed from climax_set FIRST, then climax_tail is
-            # padded from the next-best non-hook picks so we never shrink.
-            climax_pool = [p for p in by_score
-                           if hook_pick is None or id(p) is not id(hook_pick)]
-            climax_tail = climax_pool[:climax_n]
-            climax_ids = {id(p) for p in climax_tail}
-            if hook_pick is not None:
-                climax_ids.add(id(hook_pick))
-            body = [p for p in sorted_picks if id(p) not in climax_ids]
-            new_order = ([hook_pick] if hook_pick else []) + body + climax_tail
-            # Guarantee we fill every beat anchor — if hook+climax math
-            # under-fills (rare edge), pad from sorted_picks tail.
-            if len(new_order) < n:
-                used = {id(p) for p in new_order}
-                new_order += [p for p in sorted_picks if id(p) not in used]
-            picks = list(zip(beats, new_order[:n]))
+        arranged = _arrange_human_arc(
+            sorted_picks, by_source, hook=hook, climax=climax,
+        )
+        picks = list(zip(beats, arranged))
 
     # Map beat_t → next cut so we can recover the slot duration per pick.
     next_cut: dict[float, float] = {}
@@ -1250,18 +1458,11 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
         # Extend up to the source's full duration when filling the slot — the
         # candidate window is only the scoring centroid, not a usage cap.
         src_dur = float(src_clip.get("duration_s", pick.end_s))
-        # Moment refinement: candidate windows are integer-second aligned,
-        # so a HiLight tag (the user literally marking "this instant") can
-        # sit anywhere in the slot — often right at the edge. Re-anchor the
-        # source window so the tag lands ~40% in: a beat of context, then
-        # the moment, then the aftermath.
-        if "hilight_tag" in pick.reasons:
-            in_win = [t / 1000.0 for t in src_clip.get("hilight_tags_ms") or []
-                      if pick.start_s <= t / 1000.0 <= pick.end_s]
-            if in_win and src_time_needed > 0:
-                new_start = in_win[0] - 0.4 * src_time_needed
-                pick.start_s = max(0.0, min(new_start,
-                                            max(0.0, src_dur - src_time_needed)))
+        # Universal peak centering: anchor HiLight tags, cheers/laughs, jump
+        # impacts, and close-up faces ~40-45% into the slot so we see/hear the
+        # setup, the peak moment, and the human aftermath instead of chopping
+        # off the punchline at an integer second boundary.
+        _reanchor_window_to_peak(pick, src_clip, src_time_needed)
         actual_end = min(src_dur, pick.start_s + src_time_needed)
         start_i = int(pick.start_s)
         end_i = max(start_i + 1, int(actual_end + 0.999))
@@ -1397,10 +1598,13 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
                 f"{old_tail_total:.1f}s → {new_tail_total:.1f}s "
                 f"(×{mult:.2f}) to fill {target_len:.1f}s")
 
-    # Outro: fade the last shot to black so the edit ends instead of stopping.
-    # Duration scales with the final slot (never more than 60% of it, max 1s);
-    # the renderer reads `fade_out_s` and the audio tail fade already matches.
+    # Opening breath & outro fade-to-black: gently ease into the first shot
+    # (when long enough to breathe) and fade the final shot cleanly to black.
     if plan_entries:
+        first = plan_entries[0]
+        first_dur = float(first["out_duration_s"])
+        if first_dur >= 0.8:
+            first["fade_in_s"] = round(min(0.45, first_dur * 0.25), 3)
         last = plan_entries[-1]
         last["fade_out_s"] = round(
             min(1.0, float(last["out_duration_s"]) * 0.6), 3)

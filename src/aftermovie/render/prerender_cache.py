@@ -48,7 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
-CACHE_SCHEMA_VERSION = 5  # v5: drop_punch zoom punch in cache key
+CACHE_SCHEMA_VERSION = 6  # v6: fade_in_s opening breath + curved voice edges
 
 
 def _max_bytes() -> int:
@@ -226,7 +226,8 @@ class PrerenderCache:
             # Color-consistency nudge — same span, different brightness
             # correction must be a different cached clip.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",
-            # Outro fade — the same span with/without a tail fade differs.
+            # Opening breath / outro fade — same span with/without fades differs.
+            f"{float(entry.get('fade_in_s') or 0.0):.3f}",
             f"{float(entry.get('fade_out_s') or 0.0):.3f}",
             "stab" if entry.get("stabilize") else "",
         ]

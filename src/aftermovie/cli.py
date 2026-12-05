@@ -43,6 +43,8 @@ def _cli_overrides_from(args: argparse.Namespace) -> dict[str, object]:
         "audio_mix", "music_db", "clip_db", "pace", "transitions",
         "no_speed_ramp", "no_reframe", "lut",
         "source_cap", "chronological", "preview", "moments_per_source",
+        "burst_window_s", "visual_dup_threshold", "stabilize",
+        "strict_chronological",
     )
     out: dict[str, object] = {}
     for k in keys:
@@ -68,7 +70,7 @@ def _resolved_namespace(args: argparse.Namespace) -> argparse.Namespace:
     for k, v in resolved.items():
         setattr(args, k, v)
     # `theme` is also part of EffectiveConfig — preserve it on args too.
-    setattr(args, "theme", cfg.theme)
+    args.theme = cfg.theme
     return args
 
 
@@ -106,6 +108,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
         args.output = str(out_dir / f"aftermovie-{clips_name}.mp4")
         log(f"Output → {args.output}")
     opts = opts_from_namespace(args)
+    opts.theme_resolved = True
     if getattr(args, "no_reveal", None):
         opts.reveal = False
     run_auto(Path(args.clips), Path(args.song), Path(args.output), opts)
@@ -183,7 +186,7 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
                    help="Don't re-order picks by EXIF/creation time. "
                         "Env: AFTERMOVIE_CHRONOLOGICAL.")
     p.add_argument("--strict-chronological", dest="strict_chronological",
-                   action="store_true", default=False,
+                   action="store_const", const=True, default=None,
                    help="Pure capture-time order: disables the trailer arc "
                         "(best-shot hook at the front, top picks at the end) "
                         "that normally reshuffles a chronological plan.")
@@ -192,7 +195,7 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
                    help="Seconds used to collapse near-duplicate burst shots. "
                         "0 disables burst suppression.")
     p.add_argument("--stabilize", dest="stabilize",
-                   action="store_true", default=False,
+                   action="store_const", const=True, default=None,
                    help="Deshake clips whose GPMF gyro shows sustained "
                         "camera shake (deliberate spins are left alone). "
                         "Slower renders; needs GoPro telemetry.")
@@ -340,7 +343,98 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Skip the interactive confirmation prompt.")
     pca_clear.set_defaults(func=cmd_cache_clear)
 
+    pb = sub.add_parser(
+        "bench",
+        help="Benchmark available video encoders on an existing plan.json.",
+    )
+    pb.add_argument("--plan", required=True, help="Path to plan.json to render.")
+    pb.add_argument("--codecs", default=None,
+                    help="Comma-separated encoder names (e.g. x264,h264_vt,hevc_vt). "
+                         "Default: all available encoders on this host.")
+    pb.set_defaults(func=cmd_bench)
+
     return p
+
+
+def _cmd_render_from_plan(args: argparse.Namespace) -> None:
+    """Route `render-from-plan` through `pipeline_runner.run_render_only`."""
+    plan_path = Path(args.plan).expanduser().resolve()
+    if not plan_path.is_file():
+        raise SystemExit(f"--plan path is not a file: {plan_path}")
+    opts = opts_from_namespace(args)
+    if getattr(args, "no_reveal", None):
+        opts.reveal = False
+    run_render_only(plan_path, Path(args.output), opts)
+
+
+def cmd_bench(args: argparse.Namespace) -> None:
+    """Benchmark available video encoders against the same plan.json (Phase B6)."""
+    import os
+    import tempfile
+    import time
+
+    from aftermovie.render.encoder import (
+        H264_NVENC,
+        H264_VT,
+        HEVC_NVENC,
+        HEVC_VT,
+        X264,
+        has_encoder,
+    )
+
+    plan_path = Path(args.plan).expanduser().resolve()
+    if not plan_path.is_file():
+        raise SystemExit(f"--plan path is not a file: {plan_path}")
+
+    candidates = [X264, H264_VT, HEVC_VT, H264_NVENC, HEVC_NVENC]
+    if args.codecs:
+        wanted = {c.strip().lower() for c in args.codecs.split(",") if c.strip()}
+        profiles = [p for p in candidates if p.name in wanted]
+    else:
+        profiles = [p for p in candidates if has_encoder(p.video_args[1])]
+    if not profiles:
+        raise SystemExit("No matching available encoders found to benchmark.")
+
+    print(f"Benchmarking {len(profiles)} encoder(s) on {plan_path.name} (prerender cache disabled)...")
+    print(f"  {'ENCODER':14s} {'WALL (s)':>10s} {'CPU (s)':>10s} {'SIZE':>10s} {'SPEEDUP':>9s}")
+    print("  " + "-" * 57)
+
+    baseline_wall: float | None = None
+    old_codec = os.environ.get("AFTERMOVIE_VIDEO_CODEC")
+    old_cache = os.environ.get("AFTERMOVIE_PRERENDER_CACHE")
+    try:
+        os.environ["AFTERMOVIE_PRERENDER_CACHE"] = "off"
+        with tempfile.TemporaryDirectory(prefix="aftermovie_bench_") as tmpdir:
+            for prof in profiles:
+                os.environ["AFTERMOVIE_VIDEO_CODEC"] = prof.name
+                out_file = Path(tmpdir) / f"bench_{prof.name}.mp4"
+                t0 = time.perf_counter()
+                c0 = os.times()
+                cmd_render(argparse.Namespace(plan=str(plan_path), output=str(out_file)))
+                wall = time.perf_counter() - t0
+                c1 = os.times()
+                cpu = (
+                    (c1.user - c0.user) + (c1.system - c0.system)
+                    + (c1.children_user - c0.children_user)
+                    + (c1.children_system - c0.children_system)
+                )
+                size = out_file.stat().st_size if out_file.is_file() else 0
+                if baseline_wall is None:
+                    baseline_wall = wall
+                speedup = baseline_wall / max(wall, 1e-4)
+                print(
+                    f"  {prof.name:14s} {wall:10.2f} {cpu:10.2f} "
+                    f"{_fmt_bytes(size):>10s} {speedup:8.2f}x"
+                )
+    finally:
+        if old_codec is None:
+            os.environ.pop("AFTERMOVIE_VIDEO_CODEC", None)
+        else:
+            os.environ["AFTERMOVIE_VIDEO_CODEC"] = old_codec
+        if old_cache is None:
+            os.environ.pop("AFTERMOVIE_PRERENDER_CACHE", None)
+        else:
+            os.environ["AFTERMOVIE_PRERENDER_CACHE"] = old_cache
 
 
 def cmd_select(args: argparse.Namespace) -> None:
@@ -487,6 +581,15 @@ def cmd_show_config(args: argparse.Namespace) -> None:
         ("AFTERMOVIE_NO_SPEED_RAMP",  cfg_env_only.no_speed_ramp),
         ("AFTERMOVIE_NO_STILLS",      cfg_env_only.no_stills),
         ("AFTERMOVIE_NO_REFRAME",     cfg_env_only.no_reframe),
+        ("AFTERMOVIE_LUT",            cfg_env_only.lut or "(default)"),
+        ("AFTERMOVIE_SOURCE_CAP",     cfg_env_only.source_cap),
+        ("AFTERMOVIE_MOMENTS_PER_SOURCE", cfg_env_only.moments_per_source or "(default 1)"),
+        ("AFTERMOVIE_VISUAL_DUP_THRESHOLD", cfg_env_only.visual_dup_threshold if cfg_env_only.visual_dup_threshold is not None else "(default 8)"),
+        ("AFTERMOVIE_BURST_WINDOW_S", cfg_env_only.burst_window_s),
+        ("AFTERMOVIE_CHRONOLOGICAL",  cfg_env_only.chronological),
+        ("AFTERMOVIE_STABILIZE",      cfg_env_only.stabilize),
+        ("AFTERMOVIE_AUDIO_INTEREST_THRESHOLD", cfg_env_only.audio_interest_threshold),
+        ("AFTERMOVIE_OUTPUT_DIR",     cfg_env_only.output_dir),
     ]
     for k, v in rows:
         print(f"  {k:30s} {v}")
@@ -587,11 +690,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     chip = detect_chip()
     encoder = select_from_env(chip)
     env_override = (os.environ.get("AFTERMOVIE_VIDEO_CODEC") or "").strip().lower()
-    selection_note = (
-        f"(from AFTERMOVIE_VIDEO_CODEC={env_override})"
-        if env_override and env_override != "auto"
-        else "(selected automatically)"
-    )
+    if env_override and env_override != "auto":
+        if env_override == encoder.name:
+            selection_note = f"(from AFTERMOVIE_VIDEO_CODEC={env_override})"
+        else:
+            selection_note = (
+                f"(fallback — AFTERMOVIE_VIDEO_CODEC={env_override} unavailable)"
+            )
+    else:
+        selection_note = "(selected automatically)"
     cores_blurb = (
         f"{chip.eff_cores} efficiency + {chip.perf_cores} performance, "
         f"est. {chip.media_engines} media engine{'s' if chip.media_engines != 1 else ''}"
@@ -652,8 +759,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     lut_d = lut_dir()
     luts = list(lut_d.glob("*.cube")) if lut_d.is_dir() else []
     print(f"  LUTs:          {len(luts)} found in {lut_d}")
-    for l in luts:
-        print(f"    - {l.name}")
+    for lut_path in luts:
+        print(f"    - {lut_path.name}")
 
     # Score-component vocabulary — the names that may appear in
     # Candidate.components / PlanEntry.components. Surfacing them here so

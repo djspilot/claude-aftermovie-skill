@@ -9,17 +9,29 @@ Mode meanings:
 from __future__ import annotations
 
 
-def filtergraph(mode: str, music_db: float) -> str:
+def filtergraph(mode: str, music_db: float, clip_db: float | None = None) -> str:
     """Return the -filter_complex string for the final mux step.
 
     Inputs assumed in the order: [0:a] = concatenated clip audio, [1:a] = music.
     Output label is [a_out].
+
+    `clip_db` adjusts clip-audio gain in `ducked` and `clip_only` modes when
+    set to a non-default override (default `-18.0` keeps the tuned 0.7 mix
+    weight so existing presets stay balanced; explicit overrides shift gain
+    relative to that baseline).
     """
+    # Normalize music to 48 kHz stereo float so sidechaincompress / amix never
+    # hit sample-rate or channel-layout mismatches against 48 kHz clip audio.
+    music_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    # Relative gain tweak when caller explicitly changed clip_db from -18 dB.
+    clip_gain_db = 0.0 if clip_db is None else (float(clip_db) - (-18.0))
+    clip_vol = f",volume={clip_gain_db:+.2f}dB" if abs(clip_gain_db) >= 0.05 else ""
+
     if mode == "music_only":
-        return f"[1:a]volume={music_db}dB[a_out]"
+        return f"[1:a]{music_norm},volume={music_db}dB[a_out]"
 
     if mode == "clip_only":
-        return "[0:a]aresample=48000:async=1000[a_out]"
+        return f"[0:a]aresample=48000:async=1000{clip_vol}[a_out]"
 
     if mode == "ducked":
         # Smoothed, low-pumping duck:
@@ -28,12 +40,12 @@ def filtergraph(mode: str, music_db: float) -> str:
         #   - amix normalize=0 keeps the music_db level deterministic
         #   - final dynaudnorm evens overall loudness across cuts
         return (
-            "[0:a]aresample=48000:async=1000,asetpts=N/SR/TB[clip];"
+            f"[0:a]aresample=48000:async=1000,asetpts=N/SR/TB{clip_vol}[clip];"
             "[clip]asplit=2[clip_out][clip_key];"
             "[clip_key]highpass=f=200,lowpass=f=3000,"
             "dynaudnorm=f=200:g=15:p=0.7,"
             "acompressor=threshold=-30dB:ratio=4:attack=20:release=400[trigger];"
-            f"[1:a]volume={music_db}dB[m];"
+            f"[1:a]{music_norm},volume={music_db}dB[m];"
             "[m][trigger]sidechaincompress=threshold=-26dB:ratio=3:"
             "attack=60:release=1200:makeup=1[m_ducked];"
             "[m_ducked][clip_out]amix=inputs=2:duration=first:normalize=0:"

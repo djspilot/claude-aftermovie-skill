@@ -76,9 +76,18 @@ def data_dir() -> Path:
 
 
 def resolve_lut(lut_arg: str | None) -> Path | None:
-    """Resolve a LUT argument to a file path. Accepts absolute path or theme name."""
+    """Resolve a LUT argument to a file path.
+
+    Accepts:
+      - `"none"` / `"off"` → `None` (explicitly disables LUT grading)
+      - `None` / `""`      → default `cinematic.cube` (if present on disk)
+      - absolute path or theme stem name (e.g. `"punchy"`)
+    """
+    if isinstance(lut_arg, str) and lut_arg.strip().lower() in ("none", "off"):
+        return None
     if not lut_arg:
-        return lut_dir() / "cinematic.cube"
+        default_lut = lut_dir() / "cinematic.cube"
+        return default_lut if default_lut.is_file() else None
     p = Path(lut_arg).expanduser()
     if p.is_file():
         return p

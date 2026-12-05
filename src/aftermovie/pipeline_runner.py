@@ -38,7 +38,7 @@ from aftermovie.themes import ThemeResolver
 # one Seam progress flows through.
 __all__ = [
     "AutoOpts", "ProgressEvent", "opts_from_namespace",
-    "run_auto", "run_render_only",
+    "run_auto", "run_plan_only", "run_render_only",
 ]
 
 ProgressCallback = Callable[[ProgressEvent], None]
@@ -76,6 +76,10 @@ class AutoOpts:
     reveal: bool = True
     force_reanalyze: bool = False
     moments_per_source: int | None = None  # F3 ceiling; None = use scorer default (1)
+    # Set True by callers that already ran `effective_config.resolve()` so
+    # `_apply_theme` doesn't expand the theme a second time and overwrite an
+    # explicit user override that happens to equal a built-in default.
+    theme_resolved: bool = False
 
 
 # Preview-mode overrides — applied after theme expansion so --preview wins.
@@ -106,7 +110,9 @@ def _apply_preview_overrides(opts: "AutoOpts") -> "AutoOpts":
 
 
 def _apply_theme(opts: AutoOpts) -> AutoOpts:
-    """If `opts.theme` is set, fill in unset (still-at-default) theme fields."""
+    """If `opts.theme` is set (and not already resolved), fill in default theme fields."""
+    if opts.theme_resolved:
+        return opts
     current = {k: getattr(opts, k) for k in _THEME_DEFAULTS if hasattr(opts, k)}
     resolved = ThemeResolver.apply(opts.theme, current, _THEME_DEFAULTS)
     for k, v in resolved.items():
@@ -143,6 +149,91 @@ def run_render_only(plan: Path, output: Path, opts: AutoOpts | None = None,
     if opts is None or opts.reveal:
         _notify_and_reveal(output_path)
     return output_path
+
+
+def run_plan_only(
+    clips: Path,
+    song: Path,
+    opts: AutoOpts,
+    *,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[dict, bool]:
+    """Run analyze (cached) → score WITHOUT rendering.
+
+    Returns `(plan_dict, catalog_cache_hit)`. Persists the plan in
+    `plan_repo` so the GUI timeline and `run_render_only` can inspect/edit
+    and render it directly.
+    """
+    opts = _apply_theme(opts)
+    opts = _apply_preview_overrides(opts)
+
+    clips_path = Path(clips).expanduser().resolve()
+    song_path = Path(song).expanduser().resolve()
+
+    with tempfile.TemporaryDirectory(prefix="aftermovie_plan_") as tmpdir:
+        workdir = Path(tmpdir)
+        catalog_path = workdir / "catalog.json"
+        plan_path = workdir / "plan.json"
+
+        cid = catalog_repo.id_for(clips_path)
+        cached_path = catalog_repo.path_for_id(cid)
+        cache_hit = cached_path.is_file() and not opts.force_reanalyze
+        if cache_hit:
+            log(f"Using cached catalog {cid}")
+            catalog_repo.copy_into(cid, catalog_path)
+        else:
+            a = argparse.Namespace(
+                clips=str(clips_path),
+                out=str(catalog_path),
+                still_duration=opts.still_duration,
+                no_stills=opts.no_stills,
+            )
+            cmd_analyze(a)
+            try:
+                catalog = json.loads(catalog_path.read_text())
+                if isinstance(catalog, dict):
+                    catalog_repo.put(clips_path, catalog)
+                    catalog_path.write_text(json.dumps(catalog, indent=2))
+                    log(f"Cached catalog {cid}")
+            except (OSError, ValueError) as e:
+                log(f"  ! could not cache catalog {cid}: {type(e).__name__}: {e}")
+
+        if progress_cb is not None:
+            progress_cb(ProgressEvent(stage="score", stage_index=1, stage_total=1, fraction_in_stage=0.5))
+
+        s = argparse.Namespace(
+            catalog=str(catalog_path),
+            song=str(song_path),
+            out=str(plan_path),
+            max_length=opts.max_length,
+            aspect=opts.aspect,
+            res=opts.res,
+            fps=opts.fps,
+            lut=opts.lut,
+            music_db=opts.music_db,
+            clip_db=opts.clip_db,
+            no_speed_ramp=opts.no_speed_ramp,
+            audio_mix=opts.audio_mix,
+            pace=opts.pace,
+            transitions=opts.transitions,
+            titles=opts.titles,
+            title_text=opts.title_text,
+            no_reframe=opts.no_reframe,
+            source_cap=opts.source_cap,
+            chronological=opts.chronological,
+            strict_chronological=opts.strict_chronological,
+            burst_window_s=opts.burst_window_s,
+            visual_dup_threshold=opts.visual_dup_threshold,
+            moments_per_source=opts.moments_per_source,
+            stabilize=opts.stabilize,
+            preview=opts.preview,
+        )
+        cmd_score(s)
+        plan = json.loads(plan_path.read_text())
+        id_opts = PlanIdOpts(opts.theme, opts.max_length, opts.aspect, seed=0)
+        if isinstance(plan, dict):
+            plan_repo.put(cid, song_path, id_opts, plan)
+        return plan, cache_hit
 
 
 def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
@@ -199,6 +290,8 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
             log(f"  ! could not cache catalog {cid}: {type(e).__name__}: {e}")
 
     # 2) score
+    if progress_cb is not None:
+        progress_cb(ProgressEvent(stage="score", stage_index=1, stage_total=1, fraction_in_stage=0.0))
     s = argparse.Namespace(
         catalog=str(catalog_path),
         song=str(song_path),
@@ -224,8 +317,11 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
         visual_dup_threshold=opts.visual_dup_threshold,
         moments_per_source=opts.moments_per_source,
         stabilize=opts.stabilize,
+        preview=opts.preview,
     )
     cmd_score(s)
+    if progress_cb is not None:
+        progress_cb(ProgressEvent(stage="score", stage_index=1, stage_total=1, fraction_in_stage=1.0))
 
     # Hand the freshly-scored plan to the Plan Repository. Scoring is cheap
     # so we always re-score and never skip, but `put` stamps the plan with
@@ -268,10 +364,11 @@ def _notify_and_reveal(output_path: Path) -> None:
         return
     osa = shutil.which("osascript")
     if osa:
+        safe_name = output_path.name.replace("\\", "\\\\").replace('"', '\\"')
         try:
             subprocess.run(
                 [osa, "-e",
-                 f'display notification "{output_path.name} ready" '
+                 f'display notification "{safe_name} ready" '
                  f'with title "aftermovie"'],
                 check=False, capture_output=True, timeout=5,
             )

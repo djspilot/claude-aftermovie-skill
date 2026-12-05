@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -47,6 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
+CACHE_SCHEMA_VERSION = 2  # v2: true-integral speed ramps, reframe & audio-gate in key
 
 
 def _max_bytes() -> int:
@@ -79,6 +81,7 @@ class PrerenderOpts:
     encoder: EncoderProfile
     keep_audio: bool
     audio_interest_threshold: float
+    enable_reframe: bool = True
 
 
 # ---- PrerenderCache ---------------------------------------------------------
@@ -164,9 +167,27 @@ class PrerenderCache:
             (float(entry["end_s"]) - float(entry["start_s"])) / max(speed, 0.0001),
         ))
 
-        lut_name = opts.lut.name if opts.lut is not None else ""
+        lut_sig = ""
+        if opts.lut is not None:
+            try:
+                lst = opts.lut.stat()
+                lut_sig = f"{opts.lut.resolve()}|{int(lst.st_mtime_ns)}"
+            except OSError:
+                lut_sig = opts.lut.name
+
+        # Whether this entry's clip audio gets muted by the audio-interest gate.
+        interest = float(entry.get("audio_interest", 1.0))
+        audio_muted = (
+            "1" if (opts.keep_audio and opts.audio_interest_threshold > 0
+                    and interest < opts.audio_interest_threshold) else "0"
+        )
+        # Include reframe toggle + face boxes when 9:16 reframing can apply.
+        reframe_sig = ""
+        if opts.enable_reframe and opts.aspect == "9:16" and entry.get("face_bboxes"):
+            reframe_sig = json.dumps(entry["face_bboxes"], sort_keys=True)
 
         parts = [
+            f"v{CACHE_SCHEMA_VERSION}",
             str(src.resolve()) if src.exists() else str(src),
             str(src_mtime),
             str(src_size),
@@ -178,11 +199,15 @@ class PrerenderCache:
             opts.aspect,
             opts.target_res,
             str(opts.fps),
-            lut_name,
+            lut_sig,
             opts.encoder.name,
             opts.encoder.pix_fmt,
+            " ".join(opts.encoder.video_args),
             f"{float(opts.audio_interest_threshold):.6f}",
             "1" if opts.keep_audio else "0",
+            audio_muted,
+            "1" if opts.enable_reframe else "0",
+            reframe_sig,
             # Color-consistency nudge — same span, different brightness
             # correction must be a different cached clip.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",
@@ -217,26 +242,31 @@ class PrerenderCache:
         return p
 
     def put(self, key: str, src_path: Path) -> Path:
-        """Move `src_path` into the cache. Returns the cached location.
+        """Atomically move/copy `src_path` into the cache. Returns the cached location.
 
-        Hard-links when source and dest share a device, otherwise copies.
-        After the put, LRU-evicts oldest entries until total disk usage is
-        under the cap.
+        Hard-links (or copies across devices) to a unique temp path in the
+        shard directory, then `os.replace()`s into place so concurrent readers
+        never observe a half-written MP4.
         """
         dest = self.path_for_key(key)
-        self._shard_dir(key).mkdir(parents=True, exist_ok=True)
-        # If a partial / stale file exists at dest, scrap it.
-        if dest.exists():
+        shard = self._shard_dir(key)
+        shard.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(shard), prefix=f".{key}.", suffix=".tmp")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.unlink(missing_ok=True)
             try:
-                dest.unlink()
+                os.link(src_path, tmp_path)
+            except OSError:
+                shutil.copy2(src_path, tmp_path)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            os.link(src_path, dest)
-        except OSError:
-            # Cross-device or filesystem-without-hardlinks (e.g. SMB) →
-            # fall back to a copy. Slower but correct.
-            shutil.copy2(src_path, dest)
+            raise
         # Mark fresh so LRU keeps this entry around.
         try:
             now = _now()
@@ -252,24 +282,26 @@ class PrerenderCache:
         opts: PrerenderOpts,
         compute_fn: Callable[[Path], bool],
     ) -> Path | None:
-        """Hit → return cached path. Miss → compute_fn(tmp) → put → return.
-
-        `compute_fn(out_path)` must:
-          - write a finished mp4 at `out_path`
-          - return True on success, False on failure
-        On failure (False) the cache is NOT updated, the temp file (if any)
-        is removed by the caller, and this returns None so the renderer can
-        skip the entry.
-        """
+        """Hit → return cached path. Miss → compute_fn(tmp) → put → return."""
         key = self.key_for(entry, opts)
         hit = self.get(key)
         if hit is not None:
             return hit
-        # The caller hands us a workdir path it owns — compute into it and
-        # then move it into the cache. We don't manage the workdir lifecycle
-        # because each call site (currently just `_prerender_clip`) already
-        # owns one via tempfile.TemporaryDirectory.
-        return None  # pragma: no cover - convenience API not used in MVP
+        shard = self._shard_dir(key)
+        shard.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(shard), prefix=f".build_{key}.", suffix=".mp4")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            ok = bool(compute_fn(tmp_path))
+            if not ok or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                return None
+            return self.put(key, tmp_path)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ---- stats ------------------------------------------------------------
 
@@ -360,7 +392,17 @@ class PrerenderCache:
     def _save_stats(self, data: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         try:
-            self._stats_path().write_text(json.dumps(data))
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.root), prefix=".stats_", suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+                os.replace(tmp_path, self._stats_path())
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
         except OSError:
             pass
 

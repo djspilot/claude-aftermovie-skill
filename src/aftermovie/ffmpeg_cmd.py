@@ -4,12 +4,32 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 
+# Thread-local stderr sink: lets concurrent web/MCP jobs capture log lines
+# cleanly without monkey-patching process-global `sys.stderr`.
+_log_sinks = threading.local()
+
+
+def set_thread_log_sink(sink: Callable[[str], None] | None) -> Callable[[str], None] | None:
+    """Install a per-thread log callback; returns the previous sink."""
+    prev = getattr(_log_sinks, "fn", None)
+    _log_sinks.fn = sink
+    return prev
+
+
 def log(msg: str) -> None:
-    print(f"  {msg}", file=sys.stderr, flush=True)
+    line = f"  {msg}"
+    sink = getattr(_log_sinks, "fn", None)
+    if sink is not None:
+        try:
+            sink(line)
+        except Exception:
+            pass
+    print(line, file=sys.stderr, flush=True)
 
 
 def run(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
@@ -25,10 +45,10 @@ def run(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess
 # the rest stay strings. The block terminator is `progress=continue` (every
 # stats period) or `progress=end` (final emit when ffmpeg flushes the encoder).
 _PROGRESS_INT_KEYS = frozenset({
-    "frame", "fps", "bitrate", "total_size", "out_time_us",
+    "frame", "total_size", "out_time_us",
     "out_time_ms", "dup_frames", "drop_frames",
 })
-_PROGRESS_FLOAT_KEYS = frozenset({"speed"})
+_PROGRESS_FLOAT_KEYS = frozenset({"speed", "fps"})
 
 
 def _coerce_progress_value(key: str, raw: str) -> Any:
@@ -55,6 +75,13 @@ def _coerce_progress_value(key: str, raw: str) -> Any:
             return float(s)
         except ValueError:
             return None
+    if key == "bitrate":
+        # e.g. `1234.5kbits/s` -> numeric kbits/s float if parseable
+        s = raw.replace("kbits/s", "").strip()
+        try:
+            return float(s)
+        except ValueError:
+            return raw
     return raw
 
 
@@ -135,9 +162,23 @@ def run_with_progress(
 
     assert proc.stdout is not None
 
+    # Drain stderr concurrently on a reader thread so verbose ffmpeg warnings
+    # (>64 KB) can never fill the OS pipe buffer and deadlock while stdout is
+    # being read.
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            stderr_chunks.append(proc.stderr.read())
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
     def _lines() -> Iterable[str]:
-        # readline() returns "" at EOF; iterating the file object would also
-        # work but readline gives us tighter control over partial lines.
         while True:
             line = proc.stdout.readline()
             if not line:
@@ -148,17 +189,18 @@ def run_with_progress(
         for block in parse_progress_stream(_lines()):
             if total_frames is not None:
                 block.setdefault("total_frames", total_frames)
+            block["_pid"] = proc.pid
             try:
                 on_progress(block)
             except Exception:
                 # A misbehaving callback must not kill the render — log + move on.
                 pass
     else:
-        # Drain stdout so the pipe buffer doesn't fill and block ffmpeg.
         for _ in _lines():
             pass
 
-    stderr_data = proc.stderr.read() if proc.stderr is not None else ""
+    stderr_thread.join(timeout=10)
+    stderr_data = "".join(stderr_chunks)
     rc = proc.wait()
     completed = subprocess.CompletedProcess(args=full_cmd, returncode=rc,
                                             stdout="", stderr=stderr_data)

@@ -6,7 +6,6 @@ back to a centered crop.
 """
 from __future__ import annotations
 
-from typing import Iterable
 
 
 def _smooth(values: list[float], alpha: float = 0.4) -> list[float]:
@@ -42,25 +41,35 @@ def crop_x_expr_for_entry(entry: dict, source_w: int, source_h: int,
 
     # Width of the crop window in source pixels (we want target_w/target_h aspect).
     target_aspect = target_w / target_h
+    if source_w <= 0 or source_h <= 0:
+        return None
+    # Source is already at or narrower than target aspect — nothing to pan/crop
+    # horizontally (cropping to source_w and scaling would stretch vertically).
+    if (source_w / source_h) <= target_aspect * 1.02:
+        return None
     crop_w = int(round(source_h * target_aspect))
     crop_w = max(2, min(source_w, crop_w))
+    # Force even dimensions for yuv420p compatibility.
+    crop_w = max(2, crop_w - (crop_w % 2))
+    crop_h = max(2, source_h - (source_h % 2))
     half = crop_w / 2.0
 
-    # Build an ffmpeg expression: for each integer second `floor(t)`, use that
-    # second's smoothed center clamped to keep the crop window inside the frame.
-    # ffmpeg's expression language supports `if`, `floor`, `mod`, arithmetic.
-    # We assemble a chain of nested if() calls picking the second's target.
+    # Smoothly lerp between consecutive second centroids using `(t - i)` instead
+    # of hard 1-second staircase jumps.
     targets = [max(half, min(source_w - half, c * source_w)) for c in centers]
-    # x = target - half, clamped to [0, source_w - crop_w]
-    xs = [max(0, min(source_w - crop_w, t - half)) for t in targets]
+    xs = [max(0.0, min(float(source_w - crop_w), t - half)) for t in targets]
 
     if len(xs) == 1:
         x_expr = f"{xs[0]:.1f}"
     else:
-        # Build chained if() expression keyed on floor(t).
         expr = f"{xs[-1]:.1f}"
         for i in range(len(xs) - 2, -1, -1):
-            expr = f"if(lt(floor(t),{i+1}),{xs[i]:.1f},{expr})"
-        x_expr = expr
+            dx = xs[i + 1] - xs[i]
+            if abs(dx) < 0.5:
+                seg = f"{xs[i]:.1f}"
+            else:
+                seg = f"({xs[i]:.1f}+{dx:+.1f}*(t-{i}))"
+            expr = f"if(lt(t,{i+1}),{seg},{expr})"
+        x_expr = f"max(0,min({source_w - crop_w},{expr}))"
 
-    return f"crop={crop_w}:{source_h}:'{x_expr}':0"
+    return f"crop={crop_w}:{crop_h}:'{x_expr}':0"

@@ -1204,10 +1204,17 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
     for beat_t, pick in picks:
         gap = next_cut[beat_t] - beat_t
         speed_start, speed_end = decide_speed(pick, beat_t, song, no_speed_ramp)
-        # Use start-speed for slot-fill math (matches the legacy single-speed
-        # behaviour); the renderer applies the ramp internally.
         speed = speed_start
-        src_time_needed = gap * speed
+        # Exact source span needed to fill `gap` seconds of output:
+        # for a linear PTS-factor ramp from f0=1/s0 to f1=1/s1, output length
+        # is `src_dur * (f0 + f1) / 2`, so `src_dur = gap / ((f0 + f1) / 2)`.
+        if abs(speed_start - speed_end) > 0.05:
+            avg_pts_factor = (
+                (1.0 / max(speed_start, 0.0001)) + (1.0 / max(speed_end, 0.0001))
+            ) / 2.0
+            src_time_needed = gap / max(avg_pts_factor, 0.0001)
+        else:
+            src_time_needed = gap * speed
         src_clip = by_source.get(pick.source, {})
         # Extend up to the source's full duration when filling the slot — the
         # candidate window is only the scoring centroid, not a usage cap.
@@ -1252,7 +1259,7 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
             window = expo[start_i:end_i] or expo
             win_mean = sum(window) / len(window)
             luma_offset = max(-0.08, min(0.08, (target_luma - win_mean) * 0.5))
-        plan_entries.append({
+        entry_dict: dict[str, Any] = {
             "source": pick.source,
             "start_s": pick.start_s,
             "end_s": actual_end,
@@ -1270,7 +1277,10 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
             "source_width": int(src_clip.get("width", 1920)),
             "source_height": int(src_clip.get("height", 1080)),
             "face_bboxes": src_faces[start_i:end_i] if src_faces else [],
-        })
+        }
+        if src_clip.get("origin_still"):
+            entry_dict["origin_still"] = src_clip["origin_still"]
+        plan_entries.append(entry_dict)
 
     # When the allocator emits fewer entries than beat slots (often because a
     # still/live-photo heavy folder has many one-window sources), don't dump
@@ -1416,19 +1426,20 @@ def cmd_score(args: argparse.Namespace) -> None:
         preferences = load_preferences(clips_root)
 
     raw_moments = getattr(args, "moments_per_source", None)
-    moments_per_source = int(raw_moments) if raw_moments is not None else None
+    moments_per_source = int(raw_moments) if raw_moments is not None else _default_moments_per_source()
+    raw_burst = getattr(args, "burst_window_s", None)
+    burst_window_s = float(raw_burst) if raw_burst is not None else DEFAULT_BURST_WINDOW_S
+    raw_vdup = getattr(args, "visual_dup_threshold", None)
+    visual_dup_threshold = (
+        int(raw_vdup) if raw_vdup is not None else _default_visual_dup_threshold()
+    )
     entries = build_plan(
         catalog, song, target_len, args.no_speed_ramp,
         pace=getattr(args, "pace", "medium"),
         source_cap=int(getattr(args, "source_cap", 1) or 1),
         chronological=bool(getattr(args, "chronological", True)),
-        burst_window_s=float(getattr(args, "burst_window_s",
-                                      DEFAULT_BURST_WINDOW_S)
-                              or DEFAULT_BURST_WINDOW_S),
-        # `or` is wrong here: 0 means "filter off" and must survive.
-        visual_dup_threshold=(
-            int(v) if (v := getattr(args, "visual_dup_threshold", None))
-            is not None else DEFAULT_VISUAL_DUP_THRESHOLD),
+        burst_window_s=burst_window_s,
+        visual_dup_threshold=visual_dup_threshold,
         # Strict mode: pure capture-time order, no trailer arc (hook/climax
         # deliberately hoist the best picks out of time order).
         hook=bool(getattr(args, "hook", True))
@@ -1515,6 +1526,7 @@ def cmd_score(args: argparse.Namespace) -> None:
         "transitions": getattr(args, "transitions", "cut"),
         "titles": titles,
         "reframe": not getattr(args, "no_reframe", False),
+        "preview": bool(getattr(args, "preview", False)),
         "entries": entries,
     }
     out = Path(args.out).expanduser().resolve()

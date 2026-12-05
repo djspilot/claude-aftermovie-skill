@@ -66,9 +66,9 @@ def render_title_png(text: str, theme: str, frame_w: int, frame_h: int,
 
     # Measure text bbox.
     try:
-        l, t, r, b = draw.textbbox((0, 0), display_text, font=font)
-        tw, th = r - l, b - t
-        offset_x, offset_y = -l, -t
+        left, top, right, bottom = draw.textbbox((0, 0), display_text, font=font)
+        tw, th = right - left, bottom - top
+        offset_x, offset_y = -left, -top
     except AttributeError:
         tw, th = draw.textsize(display_text, font=font)
         offset_x = offset_y = 0

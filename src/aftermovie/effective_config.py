@@ -55,6 +55,12 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "source_cap": 1,
     "chronological": True,
     "output_dir": str(Path.home() / "Downloads"),
+    "moments_per_source": None,
+    "visual_dup_threshold": None,
+    "burst_window_s": 3.0,
+    "stabilize": False,
+    "strict_chronological": False,
+    "preview": False,
 }
 
 
@@ -107,6 +113,12 @@ ENV_KEYS: dict[str, tuple[str, Any]] = {
     "source_cap":               ("AFTERMOVIE_SOURCE_CAP", _parse_int),
     "chronological":            ("AFTERMOVIE_CHRONOLOGICAL", _parse_bool),
     "output_dir":               ("AFTERMOVIE_OUTPUT_DIR", _parse_str),
+    "moments_per_source":       ("AFTERMOVIE_MOMENTS_PER_SOURCE", _parse_int),
+    "visual_dup_threshold":     ("AFTERMOVIE_VISUAL_DUP_THRESHOLD", _parse_int),
+    "burst_window_s":           ("AFTERMOVIE_BURST_WINDOW_S", _parse_float),
+    "stabilize":                ("AFTERMOVIE_STABILIZE", _parse_bool),
+    "strict_chronological":     ("AFTERMOVIE_STRICT_CHRONOLOGICAL", _parse_bool),
+    "preview":                  ("AFTERMOVIE_PREVIEW", _parse_bool),
 }
 
 
@@ -132,6 +144,12 @@ class EffectiveConfig:
     source_cap: int
     chronological: bool
     output_dir: str
+    moments_per_source: int | None = None
+    visual_dup_threshold: int | None = None
+    burst_window_s: float = 3.0
+    stabilize: bool = False
+    strict_chronological: bool = False
+    preview: bool = False
 
 
 def _read_env_file(path: Path | None) -> dict[str, str]:

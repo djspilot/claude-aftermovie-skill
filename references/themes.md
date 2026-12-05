@@ -10,15 +10,17 @@ Pass `--theme <name>` to the CLI, pick one in `aftermovie select`, or set `AFTER
 
 ### `cinematic`
 - **LUT**: `cinematic.cube` — neutral with slightly cool shadows, gentle S-curve contrast, lifted blacks
+- **Finishing polish**: subtle soft vignette (`vignette=PI/6`, disabled with `--no-polish` or in `--preview`)
 - **Music**: `-9.0 dB`
 - **Pace**: `medium`
-- **Transitions**: `soft` (glide-y crossfades)
+- **Transitions**: `soft` (glide-y crossfades + section-boundary `fadeblack` dip-to-black)
 - **Audio mix**: `ducked`
 - **Speed ramping**: on
 - **Use for**: travel, landscapes, drone, movie-trailer recaps
 
 ### `punchy`
 - **LUT**: `punchy.cube` — heavier contrast, punchier saturation, deeper blacks
+- **Finishing polish**: subtle tight vignette (`vignette=PI/7`)
 - **Music**: `-6.0 dB` (hotter music driving the edit)
 - **Pace**: `fast`
 - **Transitions**: `auto` (crossfades + whip wipes on peak cuts)
@@ -28,6 +30,7 @@ Pass `--theme <name>` to the CLI, pick one in `aftermovie select`, or set `AFTER
 
 ### `chill`
 - **LUT**: `chill.cube` — desaturated, warm, soft contrast
+- **Finishing polish**: clean (no grain or vignette)
 - **Music**: `-10.0 dB`
 - **Pace**: `slow`
 - **Transitions**: `soft`
@@ -37,6 +40,7 @@ Pass `--theme <name>` to the CLI, pick one in `aftermovie select`, or set `AFTER
 
 ### `nostalgic`
 - **LUT**: `nostalgic.cube` — warm highlights, lifted blacks, subtle film fade
+- **Finishing polish**: subtle film grain (`noise=alls=4:allf=t+u`) + warm vignette (`vignette=PI/5`)
 - **Music**: `-10.0 dB`
 - **Pace**: `medium`
 - **Transitions**: `soft`

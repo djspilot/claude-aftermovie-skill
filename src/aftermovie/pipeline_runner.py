@@ -74,6 +74,10 @@ class AutoOpts:
     stabilize: bool = False  # deshake gyro-shaky clips at prerender
     no_tonemap: bool = False  # disable automatic HDR->SDR tone-mapping
     start_at_drop: bool = False  # jump straight to song build/drop hook
+    portrait_bg: str = "blur"  # blur | black for portrait clips in landscape
+    no_polish: bool = False  # disable theme vignette/grain finishing
+    telemetry_hud: bool = False  # overlay speed/G-force HUD on action peaks
+    telemetry_unit: str = "kmh"  # kmh | mph
     preview: bool = False
     reveal: bool = True
     force_reanalyze: bool = False
@@ -212,6 +216,7 @@ def run_plan_only(
             res=opts.res,
             fps=opts.fps,
             lut=opts.lut,
+            theme=opts.theme,
             music_db=opts.music_db,
             clip_db=opts.clip_db,
             no_speed_ramp=opts.no_speed_ramp,
@@ -230,6 +235,10 @@ def run_plan_only(
             stabilize=opts.stabilize,
             no_tonemap=opts.no_tonemap,
             start_at_drop=opts.start_at_drop,
+            portrait_bg=opts.portrait_bg,
+            no_polish=opts.no_polish,
+            telemetry_hud=opts.telemetry_hud,
+            telemetry_unit=opts.telemetry_unit,
             preview=opts.preview,
         )
         cmd_score(s)
@@ -305,6 +314,7 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
         res=opts.res,
         fps=opts.fps,
         lut=opts.lut,
+        theme=opts.theme,
         music_db=opts.music_db,
         clip_db=opts.clip_db,
         no_speed_ramp=opts.no_speed_ramp,
@@ -323,6 +333,10 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
         stabilize=opts.stabilize,
         no_tonemap=opts.no_tonemap,
         start_at_drop=opts.start_at_drop,
+        portrait_bg=opts.portrait_bg,
+        no_polish=opts.no_polish,
+        telemetry_hud=opts.telemetry_hud,
+        telemetry_unit=opts.telemetry_unit,
         preview=opts.preview,
     )
     cmd_score(s)
@@ -352,6 +366,77 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
     if opts.reveal:
         _notify_and_reveal(output_path)
     return output_path
+
+
+def _aspect_resolution(aspect: str, base_res: str) -> str:
+    """Scale `base_res` orientation cleanly for each aspect in multi-aspect export."""
+    try:
+        bw, bh = (int(x) for x in base_res.split("x"))
+    except ValueError:
+        bw, bh = 1920, 1080
+    long_side = max(bw, bh)
+    short_side = min(bw, bh)
+    if aspect == "9:16":
+        return f"{short_side}x{long_side}"
+    if aspect == "1:1":
+        return f"{short_side}x{short_side}"
+    return f"{long_side}x{short_side}"
+
+
+def run_multi_aspect(
+    clips: Path,
+    song: Path,
+    base_output: Path,
+    opts: AutoOpts,
+    aspects: list[str],
+    *,
+    progress_cb: ProgressCallback | None = None,
+) -> list[Path]:
+    """Score once and render multiple aspect ratios (e.g. `16:9` + `9:16`) from one Plan.
+
+    Reuses the cached Catalog, Song analysis, and Plan Entries across every aspect,
+    automatically applying face-tracked reframing for `9:16` and blurred vertical
+    backdrops for `16:9`. Emits `<stem>-16x9.mp4`, `<stem>-9x16.mp4`, etc.
+    """
+    from dataclasses import replace
+
+    valid = [a.strip() for a in aspects if a.strip() in ("16:9", "9:16", "1:1")]
+    if not valid:
+        raise ValueError(f"No valid aspects in {aspects!r}; expected 16:9, 9:16, or 1:1")
+    if len(valid) == 1:
+        single_opts = replace(opts, aspect=valid[0], res=_aspect_resolution(valid[0], opts.res))
+        return [run_auto(clips, song, base_output, single_opts, progress_cb=progress_cb)]
+
+    # Analyze & score once via `run_plan_only`.
+    plan_opts = replace(opts, aspect=valid[0], reveal=False)
+    plan, _cache_hit = run_plan_only(clips, song, plan_opts, progress_cb=progress_cb)
+
+    base_out = Path(base_output).expanduser().resolve()
+    base_out.parent.mkdir(parents=True, exist_ok=True)
+    suffix = base_out.suffix or ".mp4"
+    outputs: list[Path] = []
+
+    with tempfile.TemporaryDirectory(prefix="aftermovie_multi_") as tmpdir:
+        tmp = Path(tmpdir)
+        for asp in valid:
+            tag = asp.replace(":", "x")
+            out_path = base_out.parent / f"{base_out.stem}-{tag}{suffix}"
+            asp_plan = dict(plan)
+            asp_plan["aspect"] = asp
+            asp_plan["resolution"] = (
+                _PREVIEW_RES_BY_ASPECT.get(asp, "854x480")
+                if opts.preview else _aspect_resolution(asp, opts.res)
+            )
+            plan_file = tmp / f"plan_{tag}.json"
+            plan_file.write_text(json.dumps(asp_plan, indent=2))
+            log(f"Multi-aspect export [{asp}] → {out_path.name}")
+            r = argparse.Namespace(plan=str(plan_file), output=str(out_path))
+            cmd_render(r, progress_cb=progress_cb)
+            outputs.append(out_path)
+
+    if opts.reveal and outputs:
+        _notify_and_reveal(outputs[0])
+    return outputs
 
 
 def _notify_and_reveal(output_path: Path) -> None:

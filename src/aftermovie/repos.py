@@ -86,7 +86,8 @@ class CatalogRepository:
 
         folder = Path(folder).resolve()
         pieces = [str(folder)]
-        for sidecar_name in (SELECTION_FILENAME, PREFERENCES_FILENAME):
+        sidecar_names = (SELECTION_FILENAME, PREFERENCES_FILENAME)
+        for sidecar_name in sidecar_names:
             sidecar = folder / sidecar_name
             if sidecar.is_file():
                 try:
@@ -95,6 +96,10 @@ class CatalogRepository:
                     pass
         for f in sorted(folder.rglob("*")):
             if f.is_file():
+                # Sidecars are already hashed by content above; don't let an
+                # mtime tick on a no-op rewrite bust the catalog cache.
+                if f.parent == folder and f.name in sidecar_names:
+                    continue
                 try:
                     st = f.stat()
                     pieces.append(f"{f.relative_to(folder)}|{st.st_size}|{int(st.st_mtime)}")

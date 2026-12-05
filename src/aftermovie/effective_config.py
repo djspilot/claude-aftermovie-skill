@@ -63,6 +63,10 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "preview": False,
     "no_tonemap": False,
     "start_at_drop": False,
+    "portrait_bg": "blur",
+    "no_polish": False,
+    "telemetry_hud": False,
+    "telemetry_unit": "kmh",
 }
 
 
@@ -123,6 +127,10 @@ ENV_KEYS: dict[str, tuple[str, Any]] = {
     "preview":                  ("AFTERMOVIE_PREVIEW", _parse_bool),
     "no_tonemap":               ("AFTERMOVIE_NO_TONEMAP", _parse_bool),
     "start_at_drop":            ("AFTERMOVIE_START_AT_DROP", _parse_bool),
+    "portrait_bg":              ("AFTERMOVIE_PORTRAIT_BG", _parse_str),
+    "no_polish":                ("AFTERMOVIE_NO_POLISH", _parse_bool),
+    "telemetry_hud":            ("AFTERMOVIE_TELEMETRY_HUD", _parse_bool),
+    "telemetry_unit":           ("AFTERMOVIE_TELEMETRY_UNIT", _parse_str),
 }
 
 
@@ -156,6 +164,10 @@ class EffectiveConfig:
     preview: bool = False
     no_tonemap: bool = False
     start_at_drop: bool = False
+    portrait_bg: str = "blur"
+    no_polish: bool = False
+    telemetry_hud: bool = False
+    telemetry_unit: str = "kmh"
 
 
 def _read_env_file(path: Path | None) -> dict[str, str]:

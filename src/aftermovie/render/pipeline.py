@@ -37,8 +37,11 @@ from aftermovie.render.encoder import (
 from aftermovie.render.filters import aspect_filter
 from aftermovie.render.hdr import hdr_tonemap_filter
 from aftermovie.render.parallel import choose_max_workers, parallel_prerender
+from aftermovie.render.polish import portrait_backdrop_filter, theme_polish_filters
 from aftermovie.render.prerender_cache import PrerenderCache, PrerenderOpts
 from aftermovie.render.reframe import crop_x_expr_for_entry
+from aftermovie.render.stabilize import build_stabilize_filter
+from aftermovie.render.telemetry_hud import render_telemetry_hud_png
 from aftermovie.render.titles import (
     build_overlay_chain,
     render_title_png,
@@ -159,6 +162,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
                     encoder: EncoderProfile,
                     enable_reframe: bool = True,
                     enable_tonemap: bool = True,
+                    portrait_bg: str = "blur",
+                    theme: str | None = None,
+                    enable_polish: bool = True,
+                    is_preview: bool = False,
+                    telemetry_hud: bool = False,
+                    telemetry_unit: str = "kmh",
                     progress_cb: ProgressCallback | None = None,
                     stage_index: int = 0,
                     stage_total: int = 0,
@@ -182,6 +191,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
             audio_interest_threshold=_audio_interest_threshold(),
             enable_reframe=enable_reframe,
             enable_tonemap=enable_tonemap,
+            portrait_bg=portrait_bg,
+            theme=theme,
+            enable_polish=enable_polish,
+            is_preview=is_preview,
+            telemetry_hud=telemetry_hud,
+            telemetry_unit=telemetry_unit,
         )
         cache_key = cache.key_for(entry, opts)
         cached = cache.get(cache_key)
@@ -235,12 +250,16 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     if input_shim:
         vfilter.append(input_shim)
 
-    # ponytail: single-pass deshake — mediocre vs vidstab's two-pass, but
-    # built into every ffmpeg. Upgrade path: vidstabdetect/vidstabtransform
-    # when libvidstab is available. Runs on the original frame, before any
-    # scale/crop, where the motion estimate is most accurate.
+    # Stabilization: prefer 2-pass libvidstab (vidstabdetect -> vidstabtransform)
+    # when compiled into ffmpeg; falls back cleanly to single-pass deshake.
     if entry.get("stabilize"):
-        vfilter.append("deshake")
+        vfilter.append(build_stabilize_filter(
+            src,
+            start_s=float(entry["start_s"]),
+            duration_s=max(0.2, duration),
+            work_dir=out_clip.parent,
+            tag=f"{out_clip.stem}_stab",
+        ))
 
     reframe_filter = None
     if (enable_reframe and aspect == "9:16"
@@ -259,19 +278,14 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         vfilter.append(reframe_filter)
         vfilter.append(f"scale={target_w}:{target_h}")
     else:
-        # Letterbox when the source is meaningfully narrower than the target
-        # frame (vertical / near-vertical videos on 16:9 output). Same rule
-        # as analyze/still_filters.py:_should_letterbox so video + photo
-        # behaviour matches.
+        # Narrow/portrait source on a landscape frame: fill with darkened
+        # Gaussian-blurred backdrop (`portrait_bg="blur"`, default) or classic
+        # black pillarboxes (`portrait_bg="black"`).
         src_w = int(entry.get("source_width", 0) or 0)
         src_h = int(entry.get("source_height", 0) or 0)
         if (src_w > 0 and src_h > 0
                 and (src_w / src_h) < (target_w / target_h) * 0.85):
-            # Pillarbox/letterbox with literal black bars.
-            vfilter.append(
-                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black"
-            )
+            vfilter.append(portrait_backdrop_filter(target_w, target_h, mode=portrait_bg))
         else:
             vfilter.append(aspect_filter(aspect, target_res))
 
@@ -303,6 +317,8 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         vfilter.append(f"eq=brightness={luma_offset:.4f}")
     if lut:
         vfilter.append(f"lut3d='{_escape_filter_path(lut)}'")
+    for pf in theme_polish_filters(theme, enabled=enable_polish, is_preview=is_preview):
+        vfilter.append(pf)
     vfilter.append(f"fps={target_fps}")
     # Hold the last frame if we couldn't read enough source to fill the slot.
     if is_ramp:
@@ -349,6 +365,20 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         "-vf", vf,
     ]
     video_input_idx = 1 if audio_input_idx is not None else 0
+
+    # Optional GoPro/DJI telemetry HUD pill overlay (rendered to RGBA PNG via PIL).
+    hud_png: Path | None = None
+    hud_input_idx: int | None = None
+    if telemetry_hud:
+        cand_hud = out_clip.parent / f"{out_clip.stem}_hud.png"
+        hud_png = render_telemetry_hud_png(
+            entry, target_w, target_h, cand_hud, unit=telemetry_unit,
+        )
+        if hud_png is not None:
+            hud_input_idx = video_input_idx + 1
+            cmd += ["-loop", "1", "-i", str(hud_png)]
+
+    a_filter = ""
     if keep_audio:
         # Reset audio PTS FIRST so afade/atrim operate on 0-based timestamps.
         a_steps: list[str] = ["asetpts=N/SR/TB"]
@@ -359,6 +389,9 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         interest = float(entry.get("audio_interest", 1.0))
         if threshold > 0 and interest < threshold:
             a_steps.append("volume=0")
+        elif "audio_peak" in (entry.get("reasons") or []):
+            # Spotlight genuine human cheers/laughter/impacts slightly over the ducked bed.
+            a_steps.append("volume=+2.5dB")
         if speed != 1.0:
             a_steps.extend(_atempo_chain(speed))
         if pad_dur > 0.05:
@@ -371,18 +404,30 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         a_steps.append(f"atrim=duration={final_dur:.3f}")
         a_steps.append("asetpts=N/SR/TB")
         a_filter = ",".join(a_steps) if a_steps else "anull"
-        if audio_input_idx is not None:
-            cmd += ["-filter_complex",
-                    f"[{video_input_idx}:v]{vf}[v];[{audio_input_idx}:a]{a_filter}[a]",
-                    "-map", "[v]", "-map", "[a]"]
-            # remove the -vf flag we already moved into filter_complex
-            vf_idx = cmd.index("-vf")
-            del cmd[vf_idx:vf_idx + 2]
+
+    if audio_input_idx is not None or hud_input_idx is not None:
+        fc_parts: list[str] = []
+        if hud_input_idx is not None:
+            fc_parts.append(f"[{video_input_idx}:v]{vf}[v_base]")
+            hud_tail = f",{output_guard}" if output_guard else ""
+            fc_parts.append(f"[v_base][{hud_input_idx}:v]overlay=0:0:shortest=1{hud_tail}[v]")
         else:
-            cmd += ["-af", a_filter]
-        cmd += ["-c:a", "aac", "-ar", "48000", "-ac", "2"]
+            fc_parts.append(f"[{video_input_idx}:v]{vf}[v]")
+        if keep_audio:
+            a_src = audio_input_idx if audio_input_idx is not None else video_input_idx
+            fc_parts.append(f"[{a_src}:a]{a_filter}[a]")
+        vf_idx = cmd.index("-vf")
+        del cmd[vf_idx:vf_idx + 2]
+        cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v]"]
+        if keep_audio:
+            cmd += ["-map", "[a]", "-c:a", "aac", "-ar", "48000", "-ac", "2"]
+        else:
+            cmd += ["-an"]
     else:
-        cmd += ["-an"]
+        if keep_audio:
+            cmd += ["-af", a_filter, "-c:a", "aac", "-ar", "48000", "-ac", "2"]
+        else:
+            cmd += ["-an"]
     cmd += [
         *encoder.video_args,
         "-pix_fmt", encoder.pix_fmt,
@@ -435,6 +480,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     except subprocess.CalledProcessError:
         log(f"  ! failed to render {src.name} — skipping")
         return False
+    finally:
+        if hud_png is not None:
+            try:
+                hud_png.unlink(missing_ok=True)
+            except OSError:
+                pass
     # Only populate the cache after a clean ffmpeg exit. A half-written
     # out_clip from a crashed ffmpeg would otherwise pollute the cache and
     # break every future render at the same key.
@@ -460,6 +511,12 @@ def _prerender_worker(
     encoder: EncoderProfile,
     enable_reframe: bool,
     enable_tonemap: bool = True,
+    portrait_bg: str = "blur",
+    theme: str | None = None,
+    enable_polish: bool = True,
+    is_preview: bool = False,
+    telemetry_hud: bool = False,
+    telemetry_unit: str = "kmh",
 ) -> bool:
     """Picklable Adapter that calls `_prerender_clip` from a worker process.
 
@@ -480,6 +537,12 @@ def _prerender_worker(
         encoder=encoder,
         enable_reframe=enable_reframe,
         enable_tonemap=enable_tonemap,
+        portrait_bg=portrait_bg,
+        theme=theme,
+        enable_polish=enable_polish,
+        is_preview=is_preview,
+        telemetry_hud=telemetry_hud,
+        telemetry_unit=telemetry_unit,
         progress_cb=None,
         stage_index=stage_index,
         stage_total=stage_total,
@@ -545,6 +608,12 @@ def cmd_render(args: argparse.Namespace, *,
     enable_tonemap = bool(plan.get("tonemap", True))
     if getattr(args, "no_tonemap", False):
         enable_tonemap = False
+    portrait_bg = str(plan.get("portrait_bg") or "blur")
+    enable_polish = bool(plan.get("polish", True))
+    if getattr(args, "no_polish", False):
+        enable_polish = False
+    telemetry_hud = bool(plan.get("telemetry_hud", False)) or bool(getattr(args, "telemetry_hud", False))
+    telemetry_unit = str(plan.get("telemetry_unit") or getattr(args, "telemetry_unit", None) or "kmh")
 
     transitions_active = has_non_cut(entries)
     keep_audio = needs_clip_audio(audio_mix)
@@ -614,6 +683,12 @@ def cmd_render(args: argparse.Namespace, *,
             audio_interest_threshold=_audio_interest_threshold(),
             enable_reframe=enable_reframe,
             enable_tonemap=enable_tonemap,
+            portrait_bg=portrait_bg,
+            theme=theme,
+            enable_polish=enable_polish,
+            is_preview=is_preview,
+            telemetry_hud=telemetry_hud,
+            telemetry_unit=telemetry_unit,
         ) if cache is not None else None
 
         cache_hits: dict[int, Path] = {}
@@ -658,6 +733,12 @@ def cmd_render(args: argparse.Namespace, *,
             encoder=encoder,
             enable_reframe=enable_reframe,
             enable_tonemap=enable_tonemap,
+            portrait_bg=portrait_bg,
+            theme=theme,
+            enable_polish=enable_polish,
+            is_preview=is_preview,
+            telemetry_hud=telemetry_hud,
+            telemetry_unit=telemetry_unit,
         )
 
         # Offset miss progress events by `hit_count` over `n_entries` so the
@@ -726,7 +807,11 @@ def cmd_render(args: argparse.Namespace, *,
                 if not t.get("text"):
                     continue
                 png = tmp / f"title_{i}.png"
-                render_title_png(t["text"], theme, frame_w, frame_h, png)
+                render_title_png(
+                    t["text"], theme or "cinematic", frame_w, frame_h, png,
+                    subtitle=t.get("subtitle", ""),
+                    layout=t.get("layout", "center"),
+                )
                 title_pngs.append(png)
             _render_filter_complex(
                 clip_paths, durations, render_entries,

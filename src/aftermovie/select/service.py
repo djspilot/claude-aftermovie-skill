@@ -163,6 +163,7 @@ ALLOWED_RENDER_OVERRIDES = frozenset({
     "still_duration", "titles", "title_text", "burst_window_s",
     "moments_per_source", "visual_dup_threshold", "strict_chronological",
     "stabilize", "no_tonemap", "start_at_drop",
+    "portrait_bg", "no_polish", "telemetry_hud", "telemetry_unit",
 })
 
 # Audio file extensions the song picker accepts and `list_candidate_songs`
@@ -1106,7 +1107,7 @@ class SelectionService:
                 if not (0 <= idx < len(entries)):
                     raise ValueError(f"entry index {idx} out of range")
                 t_kind = str(op.get("kind") or "cut")
-                if t_kind not in ("cut", "crossfade", "whip"):
+                if t_kind not in ("cut", "crossfade", "whip", "fadeblack"):
                     raise ValueError(f"unsupported transition kind: {t_kind}")
                 t_dur = 0.0 if t_kind == "cut" else float(op.get("duration_s", 0.35))
                 tr: dict[str, Any] = {"kind": t_kind, "duration_s": max(0.0, min(0.9, t_dur))}

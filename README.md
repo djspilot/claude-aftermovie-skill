@@ -6,8 +6,9 @@ Runs 100% locally via `ffmpeg` + `librosa` + GPMF telemetry; no cloud upload, no
 
 ## Highlights
 
-- **Smart scoring & pacing** — combines GoPro HiLight tags, GPMF accelerometer/gyro/GPS9+GPS5 telemetry, motion energy, audio peaks, face detection, sharpness/exposure penalties, perceptual + semantic deduplication, burst suppression, librosa song-section phrasing (`intro` / `verse` / `build` / `drop` / `outro`), and optional `--start-at-drop` hook seeking for short Reels.
-- **Interactive web GUI (`aftermovie select`)** — browse and curate clips/photos/Live Photos with keyboard shortcuts (`←`/`→`, `Space`, `F`, `X`), click-to-seek song energy waveform synced with cut markers, generate & edit beat-synced plans (drag-and-drop reorder, pin, remove, inspect "Why this won?" score bars, adjust transitions), preview fast at 720p, and watch rendered MP4s directly in the browser.
+- **Smart scoring & camera telemetry** — combines GoPro HiLight tags, GPMF accelerometer/gyro/GPS9+GPS5 telemetry, **DJI `.SRT` drone telemetry** (latitude/longitude/altitude → Haversine 3D speed), **face-prominence close-up scoring**, motion energy, audio peaks, sharpness/exposure penalties, perceptual + semantic deduplication, burst suppression, librosa song-section phrasing (`intro` / `verse` / `build` / `drop` / `outro`), and optional `--start-at-drop` hook seeking for short Reels.
+- **Cinematic visual polish & editing** — **blurred portrait backdrop** for vertical clips inside landscape frames (`--portrait-bg blur|black`), **2-pass `vidstab` stabilization** (automatic fallback to `deshake`), **per-theme finishing polish** (subtle vignette & film grain, `--no-polish` to disable), **section-boundary dip-to-black** (`fadeblack`) transitions, **auto trip title cards** derived from folder name + EXIF capture dates (`--titles auto`), **optional GoPro/DJI telemetry HUD** (`--telemetry-hud`), **audio-peak spotlight** (+2.5 dB on cheers/laughs), and **multi-aspect export** (`--aspects 16:9,9:16` from one scored plan).
+- **Interactive web GUI (`aftermovie select`)** — browse and curate clips/photos/Live Photos with keyboard shortcuts (`←`/`→`, `Space`, `F`, `X`), click-to-seek song energy waveform synced with cut markers, generate & edit beat-synced plans (drag-and-drop reorder, pin, remove, inspect "Why this won?" score bars, adjust transitions including `fadeblack`), toggle portrait backdrop / theme polish / telemetry HUD / auto title cards, preview fast at 720p, and watch rendered MP4s directly in the browser.
 - **MCP server for Claude Code** — supports both `mcp >= 2.0` (`MCPServer`) and `mcp 1.x` (`FastMCP`) with background jobs, plan inspection/tweaking, and full config parity with the CLI.
 - **Fast local rendering & HDR tone-mapping** — automatic HDR → SDR Rec.709 tone-mapping (`zscale` + `tonemap=hable`) for iPhone Dolby Vision / GoPro 10-bit HLG footage before LUT grading (`--no-tonemap` to opt out), hardware-accelerated VideoToolbox HEVC on Apple Silicon (plus optional NVENC), parallel per-cut encoding, persistent analyze/song/prerender caches, and a 720p `--preview` mode.
 - **Mixed media & devices** — native video (`.mp4`, `.mov`, `.m4v`, `.insv`, `.lrv`), iPhone Live Photos (paired `.HEIC`+`.MOV` and single-file embedded MOVs via `exiftool`), standalone stills with Ken Burns motion, and direct import from GoPro SD cards, Apple Photos, or connected USB devices.
@@ -69,6 +70,14 @@ Fast 720p draft before a full render:
 ```bash
 aftermovie auto --clips ~/Movies/Iceland2026 --song ~/Music/song.mp3 \
   --output ~/Movies/iceland-preview.mp4 --theme cinematic --preview
+```
+
+Multi-aspect export (YouTube 16:9 + Reels/TikTok 9:16 from one scored plan) with auto title card and telemetry HUD:
+
+```bash
+aftermovie auto --clips ~/Movies/Iceland2026 --song ~/Music/song.mp3 \
+  --output ~/Movies/iceland.mp4 --theme punchy \
+  --aspects 16:9,9:16 --titles auto --telemetry-hud
 ```
 
 Or run the pipeline stage-by-stage (reusing `catalog.json` / `plan.json` for instant iteration):

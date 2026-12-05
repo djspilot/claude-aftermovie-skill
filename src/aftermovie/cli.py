@@ -23,6 +23,7 @@ from aftermovie.env_config import (
 from aftermovie.pipeline_runner import (
     opts_from_namespace,
     run_auto,
+    run_multi_aspect,
     run_render_only,
 )
 from aftermovie.render.pipeline import cmd_render
@@ -44,7 +45,8 @@ def _cli_overrides_from(args: argparse.Namespace) -> dict[str, object]:
         "no_speed_ramp", "no_reframe", "lut",
         "source_cap", "chronological", "preview", "moments_per_source",
         "burst_window_s", "visual_dup_threshold", "stabilize",
-        "strict_chronological",
+        "strict_chronological", "no_tonemap", "start_at_drop",
+        "portrait_bg", "no_polish", "telemetry_hud", "telemetry_unit",
     )
     out: dict[str, object] = {}
     for k in keys:
@@ -111,6 +113,11 @@ def cmd_auto(args: argparse.Namespace) -> None:
     opts.theme_resolved = True
     if getattr(args, "no_reveal", None):
         opts.reveal = False
+    raw_aspects = getattr(args, "aspects", None)
+    if raw_aspects:
+        aspect_list = [a.strip() for a in str(raw_aspects).split(",") if a.strip()]
+        run_multi_aspect(Path(args.clips), Path(args.song), Path(args.output), opts, aspect_list)
+        return
     run_auto(Path(args.clips), Path(args.song), Path(args.output), opts)
 
 
@@ -166,12 +173,28 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
                         "soft = short crossfade on every cut. "
                         "Env: AFTERMOVIE_TRANSITIONS.")
     p.add_argument("--titles", default=None,
-                   help="Comma-separated list of title kinds (intro,outro).")
+                   help="auto (derive title + EXIF date range from folder), or comma-separated intro,outro.")
     p.add_argument("--title-text", default=None,
-                   help="Title text applied to intro/outro cards.")
+                   help="Title text applied to intro/outro/auto cards.")
     p.add_argument("--no-reframe", dest="no_reframe",
                    action="store_const", const=True, default=None,
                    help="Disable face-aware reframing on 9:16 output.")
+    p.add_argument("--portrait-bg", dest="portrait_bg", default=None,
+                   choices=["blur", "black"],
+                   help="Backdrop behind portrait video clips in landscape output "
+                        "(blur = darkened Gaussian blur, black = pillarboxes). "
+                        "Env: AFTERMOVIE_PORTRAIT_BG.")
+    p.add_argument("--no-polish", dest="no_polish",
+                   action="store_const", const=True, default=None,
+                   help="Disable per-theme finishing polish (subtle vignette / film grain). "
+                        "Env: AFTERMOVIE_NO_POLISH.")
+    p.add_argument("--telemetry-hud", dest="telemetry_hud",
+                   action="store_const", const=True, default=None,
+                   help="Overlay a minimal GoPro/DJI speed & G-force HUD pill on action peaks. "
+                        "Env: AFTERMOVIE_TELEMETRY_HUD.")
+    p.add_argument("--telemetry-unit", dest="telemetry_unit", default=None,
+                   choices=["kmh", "mph"],
+                   help="Speed unit for --telemetry-hud (kmh or mph). Env: AFTERMOVIE_TELEMETRY_UNIT.")
     p.add_argument("--no-tonemap", dest="no_tonemap",
                    action="store_const", const=True, default=None,
                    help="Disable automatic HDR → SDR tone-mapping on HLG/PQ/Dolby Vision clips. "
@@ -246,6 +269,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-tonemap", dest="no_tonemap", action="store_true",
                     default=False,
                     help="Disable automatic HDR → SDR tone-mapping on HDR clips.")
+    pr.add_argument("--no-polish", dest="no_polish", action="store_true",
+                    default=False,
+                    help="Disable per-theme vignette / film grain finishing.")
+    pr.add_argument("--telemetry-hud", dest="telemetry_hud", action="store_true",
+                    default=False,
+                    help="Overlay minimal speed & G-force HUD pill on action peaks.")
+    pr.add_argument("--telemetry-unit", dest="telemetry_unit", default=None,
+                    choices=["kmh", "mph"],
+                    help="Speed unit for --telemetry-hud (kmh or mph).")
     pr.set_defaults(func=cmd_render)
 
     # Alias for discoverability — `render-from-plan` reads more clearly in
@@ -260,6 +292,15 @@ def build_parser() -> argparse.ArgumentParser:
     prfp.add_argument("--no-tonemap", dest="no_tonemap", action="store_true",
                       default=False,
                       help="Disable automatic HDR → SDR tone-mapping on HDR clips.")
+    prfp.add_argument("--no-polish", dest="no_polish", action="store_true",
+                      default=False,
+                      help="Disable per-theme vignette / film grain finishing.")
+    prfp.add_argument("--telemetry-hud", dest="telemetry_hud", action="store_true",
+                      default=False,
+                      help="Overlay minimal speed & G-force HUD pill on action peaks.")
+    prfp.add_argument("--telemetry-unit", dest="telemetry_unit", default=None,
+                      choices=["kmh", "mph"],
+                      help="Speed unit for --telemetry-hud (kmh or mph).")
     prfp.set_defaults(func=cmd_render)
 
     pu = sub.add_parser("auto", help="One-shot: analyze → score → render.")
@@ -285,6 +326,9 @@ def build_parser() -> argparse.ArgumentParser:
                     choices=ThemeResolver.names(),
                     help="Preset bundle (cinematic, punchy, chill, nostalgic). "
                          "Env: AFTERMOVIE_THEME.")
+    pu.add_argument("--aspects", dest="aspects", default=None,
+                    help="Comma-separated aspect ratios to export in one run "
+                         "(e.g. 16:9,9:16 — scores once, renders each aspect).")
     pu.add_argument("--preview", dest="preview",
                     action="store_const", const=True, default=None,
                     help="Fast-iteration render: quarter-res, 24fps, no LUT, "
@@ -603,6 +647,10 @@ def cmd_show_config(args: argparse.Namespace) -> None:
         ("AFTERMOVIE_BURST_WINDOW_S", cfg_env_only.burst_window_s),
         ("AFTERMOVIE_CHRONOLOGICAL",  cfg_env_only.chronological),
         ("AFTERMOVIE_STABILIZE",      cfg_env_only.stabilize),
+        ("AFTERMOVIE_PORTRAIT_BG",    cfg_env_only.portrait_bg),
+        ("AFTERMOVIE_NO_POLISH",      cfg_env_only.no_polish),
+        ("AFTERMOVIE_TELEMETRY_HUD",  cfg_env_only.telemetry_hud),
+        ("AFTERMOVIE_TELEMETRY_UNIT", cfg_env_only.telemetry_unit),
         ("AFTERMOVIE_AUDIO_INTEREST_THRESHOLD", cfg_env_only.audio_interest_threshold),
         ("AFTERMOVIE_OUTPUT_DIR",     cfg_env_only.output_dir),
     ]
@@ -780,6 +828,10 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     else:
         hdr_status = "unavailable (ffmpeg lacks zscale/tonemap)"
     print(f"  HDR->SDR tonemap:        {hdr_status}")
+
+    from aftermovie.render.stabilize import ffmpeg_has_vidstab
+    stab_status = "OK (2-pass vidstab)" if ffmpeg_has_vidstab() else "fallback (single-pass deshake)"
+    print(f"  stabilization:           {stab_status}")
 
     lut_d = lut_dir()
     luts = list(lut_d.glob("*.cube")) if lut_d.is_dir() else []

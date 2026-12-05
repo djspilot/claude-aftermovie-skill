@@ -46,9 +46,9 @@ High raw scores alone aren't enough to make a good montage. Before and during be
 
 Librosa analyzes the song (cached on disk under `~/.skills-data/aftermovie/song-cache/`) for tempo, beat grid, downbeats, intro boundary, and structural sections (`intro`, `verse`, `build`, `chorus`, `outro`):
 
-1. **Intro hold (or drop-hook start)** — by default cuts wait until `intro_end_s` so the opening shot breathes with the music. Pass `--start-at-drop` (or `start_at_drop: true` in MCP / GUI) to jump straight to the song's strongest `build → drop` hook (ideal for 30–45s Reels or tracks with long slow intros).
-2. **Section-aware phrasing** — `pace` (`slow`, `medium`, `fast`) controls cut density, tightening into faster cuts on `build` and `chorus` sections and relaxing on `verse` / `outro`.
-3. **Hero moments on downbeats** — highest-scoring candidates are prioritized on musical downbeats and section drops (`chorus` / `build` lifts).
+1. **Intro hold, silent-intro trim & drop-hook start** — dead leading silence at the head of a track is automatically trimmed (`--no-trim-silence` to disable); otherwise cuts wait until `intro_end_s` so the opening shot breathes with the music. Pass `--start-at-drop` (or `start_at_drop: true` in MCP / GUI) to jump straight to the song's strongest `build → drop` hook (ideal for 30–45s Reels). When an explicit `--max-length` cuts mid-song, the ending automatically snaps within ±2s to the nearest musical downbeat (`--no-phrase-snap` to disable) so the final fade lands cleanly on the bar.
+2. **Section-aware phrasing** — `pace` (`slow`, `medium`, `fast`, `auto`) controls cut density, tightening into faster cuts on `build` and `drop` sections and relaxing on `verse` / `outro`.
+3. **Hero moments & drop-hit zoom punch** — highest-scoring candidates are prioritized on musical downbeats and section drops; on `punchy` (or `--drop-punch`), major drop downbeats also receive a subtle `1.07× → 1.0×` ease-out micro zoom-punch (`--no-drop-punch` to disable).
 
 ## Speed ramping logic
 
@@ -64,7 +64,7 @@ The renderer uses the exact analytical time-warping integral for `setpts` so vid
 
 Both features are built in:
 
-- **Voice-aware ducking (`--audio-mix ducked`)** — keeps clip audio, applies a `+2.5 dB` spotlight on `audio_peak` reaction moments, and sidechain-compresses the music track under clip loudness/voices (also supports `music_only` and `clip_only`).
+- **Voice-aware ducking, wind cleanup & 2-pass mastering (`--audio-mix ducked`)** — cleans outdoor wind rumble below 95 Hz (`highpass=f=95:poles=2,lowpass=f=16000`, disable via `--no-clean-audio`), spotlights `audio_peak` reaction moments (+2.5 dB), sidechain-compresses the music under clip voices, and masters the final mix with 2-pass linear `-14 LUFS` / `-1.5 dBTP` `loudnorm` (skipped in `--preview` or via `--no-loudnorm-two-pass`).
 - **Blurred vertical backdrop (`--portrait-bg blur`) & face-tracked reframing (`--aspect 9:16`)** — vertical clips in landscape outputs fill the frame with a darkened Gaussian-blurred backdrop (or `--portrait-bg black` for pillarboxes), while 9:16 outputs smoothly interpolate horizontal crop coordinates across detected face bounding boxes (disable with `--no-reframe`).
 - **Transitions, polish & titles** — `cut`, `soft` (crossfades + section-boundary `fadeblack` dip-to-black into `outro` or out of `intro`), or `auto` (crossfades + whip wipes on peaks, never whips on static stills); subtle per-theme vignette/grain polish (`--no-polish` to disable, skipped in `--preview`); optional PIL-rendered intro/outro or `--titles auto` trip title cards (folder name + EXIF date range); and optional `--telemetry-hud` speed & G-force overlay on action peaks.
 

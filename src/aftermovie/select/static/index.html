@@ -4,119 +4,139 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aftermovie — pick your clips</title>
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
   <header class="topbar">
-    <h1 class="title">Aftermovie — pick your clips</h1>
-    <div class="toolbar" role="toolbar" aria-label="Render controls">
-      <label class="ctrl length-ctrl">
-        <span>Length</span>
-        <select id="length-mode" aria-label="Length mode">
-          <option value="full" selected>Full song</option>
-          <option value="90">90s</option>
-          <option value="60">60s</option>
-          <option value="30">30s</option>
-          <option value="custom">Custom…</option>
-        </select>
-        <input id="length-custom" class="length-custom hidden" type="number"
-               min="10" max="600" step="5" value="90"
-               aria-label="Custom target length in seconds">
-        <span id="length-custom-suffix" class="suffix length-custom-suffix hidden">s</span>
-      </label>
-      <label class="ctrl">
-        <span>Pace</span>
-        <select id="pace" aria-label="Pace">
-          <option value="auto" selected>auto</option>
-          <option value="slow">slow</option>
-          <option value="medium">medium</option>
-          <option value="fast">fast</option>
-        </select>
-      </label>
-      <label class="ctrl"
-             title="How many distinct sub-clips each source video may contribute. 1 = each file appears at most once.">
-        <span>Moments / source</span>
-        <select id="moments-per-source" aria-label="Moments per source">
-          <option value="1" selected>1 (no repeat)</option>
-          <option value="2">2</option>
-          <option value="3">3</option>
-          <option value="5">5</option>
-          <option value="8">8</option>
-        </select>
-      </label>
-      <label class="ctrl"
-             title="Drop clips that look like a higher-scored one. Off keeps every similar shot; aggressive also catches near-matches.">
-        <span>Similar clips</span>
-        <select id="visual-dup" aria-label="Similar-clip filter">
-          <option value="0">keep all</option>
-          <option value="8" selected>filter twins</option>
-          <option value="16">aggressive</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Look</span>
-        <select id="lut" aria-label="LUT">
-          <option value="">default</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Theme</span>
-        <select id="theme" aria-label="Theme">
-          <option value="">custom</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Transitions</span>
-        <select id="transitions" aria-label="Transitions">
-          <option value="soft" selected>soft</option>
-          <option value="auto">auto</option>
-          <option value="cut">cut</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Audio</span>
-        <select id="audio-mix" aria-label="Audio mix">
-          <option value="ducked" selected>ducked</option>
-          <option value="music_only">music only</option>
-          <option value="clip_only">clip only</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Aspect</span>
-        <select id="aspect" aria-label="Aspect ratio">
-          <option value="16:9" selected>16:9</option>
-          <option value="9:16">9:16</option>
-          <option value="1:1">1:1</option>
-        </select>
-      </label>
-      <label class="ctrl">
-        <span>Reuse</span>
-        <input id="source-cap" type="number" min="1" max="5" step="1" value="1" aria-label="Max uses per source">
-      </label>
-      <label class="check">
-        <input id="speed-ramp" type="checkbox" checked>
-        <span>Speed ramps</span>
-      </label>
-      <label class="check">
-        <input id="reframe" type="checkbox" checked>
-        <span>Reframe</span>
-      </label>
-      <label class="check">
-        <input id="keep-bursts" type="checkbox" checked>
-        <span>Keep nearby</span>
-      </label>
-      <label class="check"
-             title="Pure capture-time order: no best-shot opener or top-picks ending.">
-        <input id="strict-chrono" type="checkbox">
-        <span>Strict timeline</span>
-      </label>
-      <button id="select-all" class="btn ghost" type="button">Select all</button>
-      <button id="deselect-all" class="btn ghost" type="button">Deselect all</button>
-      <span id="counter" class="counter" aria-live="polite">0 of 0 selected</span>
-      <button id="render-preview-btn" class="btn secondary" type="button" title="Quarter-res, no LUT, no reframe — for fast iteration">⚡ Render Preview</button>
-      <button id="render" class="btn primary" type="button">▶ Render Final</button>
+    <div class="topbar-primary">
+      <h1 class="title">Aftermovie</h1>
+      <div class="toolbar" role="toolbar" aria-label="Render controls">
+        <label class="ctrl length-ctrl">
+          <span>Length</span>
+          <select id="length-mode" aria-label="Length mode">
+            <option value="full" selected>Full song</option>
+            <option value="90">90s</option>
+            <option value="60">60s</option>
+            <option value="30">30s</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input id="length-custom" class="length-custom hidden" type="number"
+                 min="10" max="600" step="5" value="90"
+                 aria-label="Custom target length in seconds">
+          <span id="length-custom-suffix" class="suffix length-custom-suffix hidden">s</span>
+        </label>
+        <label class="ctrl">
+          <span>Pace</span>
+          <select id="pace" aria-label="Pace">
+            <option value="auto" selected>auto</option>
+            <option value="slow">slow</option>
+            <option value="medium">medium</option>
+            <option value="fast">fast</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <span>Theme</span>
+          <select id="theme" aria-label="Theme">
+            <option value="">custom</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <span>Aspect</span>
+          <select id="aspect" aria-label="Aspect ratio">
+            <option value="16:9" selected>16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="1:1">1:1</option>
+          </select>
+        </label>
+        <span id="counter" class="counter" aria-live="polite">0 of 0 selected</span>
+        <button id="generate-plan-btn" class="btn ghost" type="button"
+                title="Score clips against the song and preview the Plan timeline without rendering">
+          ✨ Generate Plan
+        </button>
+        <button id="render-preview-btn" class="btn secondary" type="button"
+                title="Quarter-res, no LUT, no reframe — fast iteration">
+          ⚡ Render Preview
+        </button>
+        <button id="render" class="btn primary" type="button">▶ Render Final</button>
+      </div>
     </div>
+
+    <details class="advanced-bar" id="advanced-controls">
+      <summary class="advanced-summary">Fine-tune options (LUT, transitions, audio, reuse, stabilization)</summary>
+      <div class="advanced-controls-row">
+        <label class="ctrl"
+               title="How many distinct sub-clips each source video may contribute. 1 = each file appears at most once.">
+          <span>Moments / source</span>
+          <select id="moments-per-source" aria-label="Moments per source">
+            <option value="1" selected>1 (no repeat)</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="5">5</option>
+            <option value="8">8</option>
+          </select>
+        </label>
+        <label class="ctrl"
+               title="Drop clips that look like a higher-scored one. Off keeps every similar shot; aggressive also catches near-matches.">
+          <span>Similar clips</span>
+          <select id="visual-dup" aria-label="Similar-clip filter">
+            <option value="0">keep all</option>
+            <option value="8" selected>filter twins</option>
+            <option value="16">aggressive</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <span>Look</span>
+          <select id="lut" aria-label="LUT">
+            <option value="">default</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <span>Transitions</span>
+          <select id="transitions" aria-label="Transitions">
+            <option value="soft" selected>soft</option>
+            <option value="auto">auto</option>
+            <option value="cut">cut</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <span>Audio</span>
+          <select id="audio-mix" aria-label="Audio mix">
+            <option value="ducked" selected>ducked</option>
+            <option value="music_only">music only</option>
+            <option value="clip_only">clip only</option>
+          </select>
+        </label>
+        <label class="ctrl" title="Max times a single source file may appear (automatically raised when Moments / source increases).">
+          <span>Reuse</span>
+          <input id="source-cap" type="number" min="1" max="8" step="1" value="1" aria-label="Max uses per source">
+        </label>
+        <label class="check">
+          <input id="speed-ramp" type="checkbox" checked>
+          <span>Speed ramps</span>
+        </label>
+        <label class="check">
+          <input id="reframe" type="checkbox" checked>
+          <span>Reframe</span>
+        </label>
+        <label class="check">
+          <input id="keep-bursts" type="checkbox" checked>
+          <span>Keep nearby</span>
+        </label>
+        <label class="check"
+               title="Pure capture-time order: no best-shot opener or top-picks ending.">
+          <input id="strict-chrono" type="checkbox">
+          <span>Strict timeline</span>
+        </label>
+        <label class="check"
+               title="Deshake clips whose GoPro gyro shows sustained camera shake.">
+          <input id="stabilize" type="checkbox">
+          <span>Stabilize</span>
+        </label>
+      </div>
+    </details>
   </header>
+
+  <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="Notifications"></div>
 
   <main>
     <section id="song-section" class="song-section" aria-label="Song picker">
@@ -124,8 +144,10 @@
         <span class="song-label">Song:</span>
         <span id="song-current-path" class="song-current-path" title="">none selected</span>
         <span id="song-meta" class="song-meta" aria-live="polite"></span>
-        <svg id="song-sparkline" class="song-sparkline" viewBox="0 0 100 20"
+        <svg id="song-sparkline" class="song-sparkline" viewBox="0 0 200 28"
              preserveAspectRatio="none" aria-hidden="true"></svg>
+        <audio id="song-audio" class="song-audio hidden" controls preload="metadata"
+               aria-label="Song preview player"></audio>
       </div>
       <div class="song-row song-pick">
         <label class="ctrl song-file-ctrl">
@@ -152,11 +174,13 @@
              role="group" aria-label="Recent songs"></div>
       </div>
     </section>
+
     <div id="status" class="status" role="status" aria-live="polite">Loading sources…</div>
     <div id="preview-status" class="preview-status hidden" aria-live="polite">
       <span id="preview-badge" class="preview-badge">Preview</span>
       <span id="preview-message" class="preview-message"></span>
       <span id="cache-indicator" class="cache-indicator hidden" title="Reused cached analyze data">Reuse analysis</span>
+      <button id="reopen-modal-btn" class="btn ghost hidden" type="button">Show progress</button>
     </div>
 
     <details id="import-panel" class="import-panel hidden">
@@ -189,22 +213,56 @@
           <div id="import-success" class="import-success hidden">
             <span class="import-success-msg"></span>
             <code id="import-dest" class="path import-dest"></code>
-            <a id="import-use-folder" class="btn ghost" href="#" type="button">Use this folder</a>
+            <a id="import-use-folder" class="btn ghost" href="#">Use this folder</a>
           </div>
           <pre id="import-log" class="import-log" aria-label="Import log"></pre>
         </div>
       </div>
     </details>
 
+    <div class="grid-toolbar" aria-label="Filter and select clips">
+      <div class="filter-pills" role="group" aria-label="Filter clips by type">
+        <button class="filter-pill active" data-filter="all" type="button">All</button>
+        <button class="filter-pill" data-filter="selected" type="button">Selected</button>
+        <button class="filter-pill" data-filter="video" type="button">Videos</button>
+        <button class="filter-pill" data-filter="still" type="button">Photos</button>
+        <button class="filter-pill" data-filter="live_photo" type="button">Live Photos</button>
+        <button class="filter-pill" data-filter="favorited" type="button">★ Favorites</button>
+        <button class="filter-pill" data-filter="banned" type="button">⛔ Banned</button>
+      </div>
+      <input id="grid-search" class="grid-search" type="search"
+             placeholder="Search filenames…" aria-label="Search clip filenames">
+      <div class="grid-bulk-actions">
+        <button id="select-all" class="btn ghost" type="button">Select all</button>
+        <button id="deselect-all" class="btn ghost" type="button">Deselect all</button>
+      </div>
+    </div>
+
     <div id="grid" class="grid" aria-label="Clip thumbnails"></div>
 
     <section id="plan-panel" class="plan-panel hidden" aria-label="Plan timeline">
       <div class="plan-header">
-        <h2 class="plan-title">Plan timeline</h2>
-        <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
+        <div class="plan-header-left">
+          <h2 class="plan-title">Plan timeline</h2>
+          <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
+        </div>
+        <div class="plan-header-actions">
+          <button id="plan-preview-btn" class="btn secondary hidden" type="button"
+                  title="Render a fast preview of this exact plan">⚡ Preview Plan</button>
+          <button id="plan-render-btn" class="btn primary hidden" type="button"
+                  title="Render the final MP4 from this exact plan">▶ Render Plan</button>
+        </div>
       </div>
-      <div id="plan-empty" class="plan-empty hidden">Render once to see the plan.</div>
+      <div id="plan-empty" class="plan-empty hidden">Click <strong>✨ Generate Plan</strong> (or Render once) to inspect and steer the timeline.</div>
       <div id="plan-timeline" class="plan-timeline" role="list" aria-label="Plan entries"></div>
+      <div id="plan-inspector" class="plan-inspector hidden" aria-label="Why this clip won">
+        <div class="inspector-header">
+          <strong id="inspector-title">Entry details</strong>
+          <span id="inspector-subtitle" class="inspector-subtitle"></span>
+          <button id="inspector-close" class="btn ghost" type="button" aria-label="Close inspector">✕</button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </div>
     </section>
   </main>
 
@@ -223,33 +281,36 @@
       </div>
       <pre id="modal-log" class="modal-log" aria-label="Render log"></pre>
       <div id="modal-result" class="modal-result hidden">
+        <video id="modal-video" class="modal-video hidden" controls playsinline></video>
         <p>Output:</p>
         <code id="modal-path" class="path"></code>
         <div class="modal-actions">
           <button id="copy-path" class="btn ghost" type="button">Copy path</button>
-          <a id="reveal-link" class="btn ghost" href="#" target="_blank" rel="noopener">Reveal in Finder</a>
+          <a id="reveal-link" class="btn ghost" href="#" target="_blank" rel="noopener">Open file URL</a>
+          <button id="promote-final-btn" class="btn primary hidden" type="button">▶ Promote to Final</button>
         </div>
       </div>
       <div class="modal-actions modal-close-row">
+        <button id="modal-cancel" class="btn danger hidden" type="button">Cancel render</button>
         <button id="modal-close" class="btn ghost" type="button">Close</button>
       </div>
     </div>
   </div>
 
   <template id="cell-template">
-    <div class="cell selected" tabindex="0" role="button" aria-pressed="true">
-      <div class="thumb-wrap">
+    <div class="cell selected">
+      <div class="thumb-wrap" tabindex="0" role="button" aria-pressed="true">
         <img class="thumb" alt="" loading="lazy">
         <span class="badge"></span>
         <span class="x-overlay" aria-hidden="true">✕</span>
-        <div class="pref-controls" aria-label="Preferences">
-          <button class="pref-btn pref-fav" type="button"
-                  aria-label="Favorite this clip" aria-pressed="false"
-                  title="Favorite — boosts this clip in scoring">★</button>
-          <button class="pref-btn pref-ban" type="button"
-                  aria-label="Ban this clip" aria-pressed="false"
-                  title="Ban — never include this clip in renders">⛔</button>
-        </div>
+      </div>
+      <div class="pref-controls" aria-label="Preferences">
+        <button class="pref-btn pref-fav" type="button"
+                aria-label="Favorite this clip" aria-pressed="false"
+                title="Favorite — boosts this clip in scoring">★</button>
+        <button class="pref-btn pref-ban" type="button"
+                aria-label="Ban this clip" aria-pressed="false"
+                title="Ban — never include this clip in renders">⛔</button>
       </div>
       <div class="name" title=""></div>
     </div>
@@ -260,16 +321,24 @@
       <div class="plan-thumb-wrap">
         <img class="plan-thumb" alt="" loading="lazy">
         <span class="plan-transition hidden"></span>
+        <span class="plan-speed hidden"></span>
         <span class="plan-duration"></span>
+        <span class="plan-score-pill hidden"></span>
       </div>
       <div class="plan-name" title=""></div>
       <div class="plan-reasons"></div>
       <div class="plan-audio hidden" aria-label="Audio interest">
         <span class="plan-audio-bar"></span>
       </div>
+      <div class="plan-tile-actions" aria-label="Edit entry">
+        <button class="plan-act plan-move-left" type="button" title="Move earlier">←</button>
+        <button class="plan-act plan-move-right" type="button" title="Move later">→</button>
+        <button class="plan-act plan-pin" type="button" title="Pin entry">📌</button>
+        <button class="plan-act plan-remove" type="button" title="Remove from plan">✕</button>
+      </div>
     </div>
   </template>
 
-  <script src="app.js?v=9" defer></script>
+  <script src="app.js?v=10" defer></script>
 </body>
 </html>

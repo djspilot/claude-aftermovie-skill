@@ -46,7 +46,23 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from aftermovie.select.service import SelectionService
+from aftermovie.select.service import AUDIO_EXTS, SelectionService
+
+_MAX_JSON_BYTES = 5 * 1024 * 1024        # 5 MB cap on JSON POST bodies
+_MAX_UPLOAD_BYTES = 150 * 1024 * 1024    # 150 MB cap on uploaded song files
+_LOCAL_ORIGIN_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _is_allowed_origin(origin: str | None) -> bool:
+    """Reject cross-site POSTs from non-localhost origins (blocks CSRF)."""
+    if not origin:
+        return True  # non-browser clients (curl, tests) omit Origin
+    try:
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and host in _LOCAL_ORIGIN_HOSTS
+    except ValueError:
+        return False
 
 
 # ---- multipart helper -------------------------------------------------------
@@ -73,13 +89,12 @@ def _parse_multipart_one_file(body: bytes, boundary: str) -> tuple[str, bytes]:
         # Strip the trailing CRLF that precedes the next boundary delimiter.
         if payload.endswith(b"\r\n"):
             payload = payload[:-2]
-        try:
-            header_text = header_blob.decode("utf-8", errors="replace")
-        except UnicodeDecodeError as exc:
-            raise ValueError("bad multipart headers") from exc
-        # Find the filename in Content-Disposition.
+        header_text = header_blob.decode("utf-8", errors="replace")
+        # Require a file part (`filename="..."`) so plain form fields aren't misread as audio.
         m = re.search(r'filename="([^"]*)"', header_text)
-        filename = m.group(1) if m else "song"
+        if not m:
+            continue
+        filename = m.group(1) or "song"
         return filename, payload
     raise ValueError("no file part in multipart body")
 
@@ -116,15 +131,81 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        if length > _MAX_JSON_BYTES:
+            raise OverflowError("request body too large")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        return data if isinstance(data, dict) else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("malformed JSON body") from exc
+        if not isinstance(data, dict):
+            raise ValueError("expected JSON object")
+        return data
+
+    def _serve_media_file(self, path: Path) -> None:
+        """Stream a local audio/video file with HTTP Range (206) support."""
+        import mimetypes
+
+        if not path.is_file():
+            self._send_json({"error": "not_found"}, status=404)
+            return
+        total_size = path.stat().st_size
+        ctype, _ = mimetypes.guess_type(path.name)
+        if not ctype:
+            ext = path.suffix.lower()
+            ctype = "video/mp4" if ext == ".mp4" else "application/octet-stream"
+
+        range_hdr = self.headers.get("Range")
+        start = 0
+        end = total_size - 1
+        status = 200
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            lo_s, _, hi_s = spec.partition("-")
+            try:
+                if lo_s == "":
+                    suffix_len = int(hi_s)
+                    start = max(0, total_size - suffix_len)
+                else:
+                    start = int(lo_s)
+                    if hi_s:
+                        end = min(total_size - 1, int(hi_s))
+                if start < 0 or start > end or start >= total_size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.end_headers()
+                    return
+                status = 206
+            except ValueError:
+                start, end, status = 0, total_size - 1, 200
+
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+        self.end_headers()
+        with path.open("rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     # ---- GET ----
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
@@ -153,6 +234,21 @@ class _Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/status/([A-Za-z0-9\-]+)$", route)
             if m:
                 self._serve_status(m.group(1))
+                return
+            m = re.match(r"^/api/media/output/([A-Za-z0-9\-]+)$", route)
+            if m:
+                out_path = self.service.output_path_for_job(m.group(1))
+                if out_path is None:
+                    self._send_json({"error": "not_found"}, status=404)
+                    return
+                self._serve_media_file(out_path)
+                return
+            if route == "/api/media/song":
+                song = self.service.song_default
+                if song is None or not Path(song).is_file():
+                    self._send_json({"error": "not_found"}, status=404)
+                    return
+                self._serve_media_file(Path(song))
                 return
             if route == "/api/import-sources":
                 self._serve_import_sources()
@@ -192,26 +288,51 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---- POST ----
     def do_POST(self) -> None:  # noqa: N802
+        if not _is_allowed_origin(self.headers.get("Origin")):
+            self._send_json({"error": "forbidden", "detail": "disallowed Origin"}, status=403)
+            return
         parsed = urlparse(self.path)
         route = parsed.path
         try:
-            if route == "/api/selection":
-                self._handle_selection(self._read_json())
-                return
-            if route == "/api/preferences":
-                self._handle_preferences(self._read_json())
-                return
-            if route == "/api/render":
-                self._handle_render(self._read_json())
-                return
-            if route == "/api/import":
-                self._handle_import(self._read_json())
-                return
-            if route == "/api/set-song-path":
-                self._handle_set_song_path(self._read_json())
-                return
             if route == "/api/upload-song":
                 self._handle_upload_song()
+                return
+            m = re.match(r"^/api/cancel/([A-Za-z0-9\-]+)$", route)
+            if m:
+                ok = self.service.cancel_render(m.group(1))
+                self._send_json({"cancelled": ok})
+                return
+            try:
+                body = self._read_json()
+            except OverflowError as e:
+                self._send_json({"error": "payload_too_large", "detail": str(e)}, status=413)
+                return
+            except ValueError as e:
+                self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+                return
+            if route == "/api/selection":
+                self._handle_selection(body)
+                return
+            if route == "/api/preferences":
+                self._handle_preferences(body)
+                return
+            if route == "/api/render":
+                self._handle_render(body)
+                return
+            if route == "/api/render-plan":
+                self._handle_render_plan(body)
+                return
+            if route == "/api/plan/generate":
+                self._handle_plan_generate(body)
+                return
+            if route == "/api/plan/edit":
+                self._handle_plan_edit(body)
+                return
+            if route == "/api/import":
+                self._handle_import(body)
+                return
+            if route == "/api/set-song-path":
+                self._handle_set_song_path(body)
                 return
             self._send_json({"error": "not_found", "path": route}, status=404)
         except Exception as e:
@@ -306,6 +427,35 @@ class _Handler(BaseHTTPRequestHandler):
         job = self.service.start_render(body)
         self._send_json({"job_id": job.job_id})
 
+    def _handle_render_plan(self, body: dict[str, Any]) -> None:
+        try:
+            job = self.service.start_render_plan(body)
+        except ValueError as e:
+            self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+            return
+        self._send_json({"job_id": job.job_id})
+
+    def _handle_plan_generate(self, body: dict[str, Any]) -> None:
+        try:
+            res = self.service.generate_plan(body)
+        except ValueError as e:
+            self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+            return
+        self._send_json(res)
+
+    def _handle_plan_edit(self, body: dict[str, Any]) -> None:
+        ops = body.get("ops")
+        if not isinstance(ops, list):
+            self._send_json({"error": "bad_request",
+                             "detail": "expected JSON body with 'ops': []"}, status=400)
+            return
+        try:
+            plan = self.service.edit_plan(ops)
+        except ValueError as e:
+            self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+            return
+        self._send_json(plan)
+
     def _serve_import_sources(self) -> None:
         try:
             self._send_json(self.service.available_import_sources())
@@ -351,11 +501,21 @@ class _Handler(BaseHTTPRequestHandler):
                              "detail": "expected multipart/form-data"},
                             status=400)
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json({"error": "bad_request",
+                             "detail": "invalid Content-Length"}, status=400)
+            return
         if length <= 0:
             self._send_json({"error": "bad_request",
                              "detail": "empty upload"},
                             status=400)
+            return
+        if length > _MAX_UPLOAD_BYTES:
+            self._send_json({"error": "payload_too_large",
+                             "detail": "song upload exceeds 150 MB limit"},
+                            status=413)
             return
         # Extract boundary.
         m = re.search(r"boundary=(.+?)(?:;|$)", ctype)
@@ -379,14 +539,18 @@ class _Handler(BaseHTTPRequestHandler):
                             status=400)
             return
 
-        # Cache the upload under SHA1(content).<ext>. The cache lives next to
-        # the song-analysis cache so both song-related blobs collocate under
-        # ~/.skills-data/aftermovie/.
+        # Validate audio extension BEFORE writing anything to disk.
+        ext = Path(filename or "song").suffix.lower() or ".mp3"
+        if ext not in AUDIO_EXTS:
+            self._send_json({"error": "bad_request",
+                             "detail": f"unsupported audio extension: {ext}"},
+                            status=400)
+            return
+
         import hashlib
         from aftermovie.config import data_dir
 
         sha = hashlib.sha1(payload).hexdigest()
-        ext = Path(filename or "song").suffix.lower() or ".mp3"
         songs_dir = data_dir() / "songs"
         songs_dir.mkdir(parents=True, exist_ok=True)
         dest = songs_dir / f"{sha}{ext}"
@@ -528,9 +692,9 @@ def run(clips: Path, *, port: int = 8765, song: Path | None = None,
     print("Press Ctrl-C to stop.", flush=True)
     if open_browser:
         try:
-            import subprocess
-            subprocess.run(["open", srv.url], check=False, capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
+            import webbrowser
+            webbrowser.open(srv.url)
+        except Exception:
             pass
     try:
         # Block until interrupted. We use a sleep loop so the daemon HTTP

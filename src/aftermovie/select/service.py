@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import io
 import json
-import sys
 import threading
 import time
 import traceback
@@ -112,24 +111,18 @@ class SaveResult:
 class RenderJob:
     """Mutable state of one in-flight (or finished) render.
 
-    `stage` / `stage_index` / `stage_total` / `progress_percent` / `eta_s`
-    are written from the worker thread under `_progress_lock`; readers
-    (HTTP poll) grab a consistent snapshot via `status()`. `cpu_seconds_used`
-    is the sum of `time.process_time()` deltas across stage transitions —
-    when VideoToolbox lands (Phase B) this number drops dramatically while
-    wall-clock holds steady, which is the whole point of A4.
+    All progress and log fields are guarded by `_lock` so worker updates
+    and HTTP status polls never race or raise on concurrent deque iteration.
     """
 
     job_id: str
-    state: str = "running"  # "running" | "done" | "error"
+    state: str = "running"  # "running" | "done" | "error" | "cancelled"
     output_path: str | None = None
     error: str | None = None
     log_tail: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     # ---- progress fields (Phase A2) ----
-    # `stage` is one of: "", "analyze", "score", "prerender", "assemble",
-    # "mux", "done", "error". Empty string before the worker has set anything.
     stage: str = ""
     stage_index: int = 0
     stage_total: int = 0
@@ -137,17 +130,15 @@ class RenderJob:
     eta_s: float | None = None
     current_ffmpeg_pid: int | None = None
     cpu_seconds_used: float = 0.0
+    cache_hit: bool = False
+    is_preview: bool = False
+    cancelled: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 @dataclass
 class ImportJob:
-    """Mutable state of one in-flight (or finished) import.
-
-    Mirrors `RenderJob` shape — same lifecycle (`running` → `done`/`error`),
-    same `log_tail` deque so `_LogCapture` can be reused unchanged. Adds
-    progress counters (`copied`, `skipped`, `failed`, `total`) and the
-    `dest_folder` the worker is writing into.
-    """
+    """Mutable state of one in-flight (or finished) import."""
 
     job_id: str
     state: str = "running"  # "running" | "done" | "error"
@@ -160,6 +151,7 @@ class ImportJob:
     log_tail: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 # Whitelist of render overrides — only known knobs flow through. Kept at
@@ -285,32 +277,23 @@ def _run_render_job(
     overrides: dict[str, Any],
 ) -> None:
     """Worker thread: drive `pipeline_runner.run_auto` and capture state on the job."""
-    # Imports are deferred so just importing `select.service` doesn't drag in
-    # librosa/numpy/ffmpeg-heavy modules in test contexts that don't render.
-    from aftermovie.effective_config import resolve
-    from aftermovie.pipeline_runner import opts_from_namespace, run_auto
-
-    saved_stderr = sys.stderr
-    sys.stderr = _LogCapture(job, saved_stderr if sys.stderr is not None else None)
-    # Thread-safe progress writes — the HTTP poll thread reads these fields
-    # via `status()` so all mutations go through the lock.
-    progress_lock = threading.Lock()
-    # CPU-seconds bookkeeping. `time.process_time()` measures user+system CPU
-    # consumed by *this* process (the worker thread + any main-thread work it
-    # triggers — librosa/numpy stuff). It doesn't include child processes
-    # like ffmpeg; we add those via `os.times().children_*` below at each
-    # stage boundary so the GUI sees the full picture.
     import os
+    from aftermovie.effective_config import resolve
+    from aftermovie.ffmpeg_cmd import set_thread_log_sink
+    from aftermovie.pipeline_runner import opts_from_namespace, run_auto
+    from aftermovie.repos import catalog_repo
+
+    def _log_sink(line: str) -> None:
+        with job._lock:
+            job.log_tail.append(line)
+
+    prev_sink = set_thread_log_sink(_log_sink)
     cpu_start = time.process_time()
     children_start = os.times()
-    # When did the current stage begin? Used for ETA math.
     stage_started_wall: dict[str, float] = {}
-    last_stage_seen: list[str] = [""]
 
-    def _set_stage(stage: str, *, index: int = 0, total: int = 0) -> None:
-        """Mark `stage` started; record wall-clock + accumulate CPU seconds."""
+    def _sample_cpu_delta() -> float:
         nonlocal cpu_start, children_start
-        now = time.time()
         cpu_now = time.process_time()
         children_now = os.times()
         delta = (cpu_now - cpu_start) + max(
@@ -318,59 +301,47 @@ def _run_render_job(
             (children_now.children_user + children_now.children_system)
             - (children_start.children_user + children_start.children_system),
         )
-        with progress_lock:
+        cpu_start = cpu_now
+        children_start = children_now
+        return delta
+
+    def _set_stage(stage: str, *, index: int = 0, total: int = 0) -> None:
+        now = time.time()
+        delta = _sample_cpu_delta()
+        with job._lock:
             job.cpu_seconds_used += delta
             job.stage = stage
             job.stage_index = index
             job.stage_total = total
-            # Anchor `progress_percent` at the stage's cumulative budget so the
-            # bar jumps forward at each boundary even before the first
-            # frame=N tick of the new stage arrives.
             job.progress_percent = _STAGE_CUMULATIVE.get(stage, job.progress_percent)
-            if stage in ("done", "error"):
+            if stage in ("done", "error", "cancelled"):
                 job.eta_s = 0.0
-        cpu_start = cpu_now
-        children_start = children_now
         stage_started_wall[stage] = now
-        last_stage_seen[0] = stage
 
     def _on_progress(event: "Any") -> None:
-        """Translate a `ProgressEvent` into RenderJob field updates.
-
-        Stage boundaries inside the prerender loop are detected here too:
-        when `event.stage_index` jumps to a new value we treat that as the
-        next clip's slice of the prerender budget starting. The per-clip
-        slice is `prerender_weight / N`, so overall % advances smoothly
-        across the whole pool.
-        """
         stage = event.stage
         idx = event.stage_index
         total = max(1, event.stage_total or 1)
         frac = max(0.0, min(1.0, event.fraction_in_stage))
-        # Map (stage, idx, frac) onto overall percent. For multi-step stages
-        # like prerender, each clip owns 1/N of the stage budget; the current
-        # clip is at fraction `(idx-1+frac) / N`.
         per_step_frac = ((max(idx, 1) - 1) + frac) / total
         stage_budget = RENDER_STAGE_WEIGHTS.get(stage, 0.0)
         base = _STAGE_CUMULATIVE.get(stage, 0.0)
         overall = base + stage_budget * per_step_frac
-        # ETA from the in-stage progress so far. Cheap, slightly biased on the
-        # first ~5 % of the stage; the GUI surfaces "—" until the bias bleeds
-        # out (>5 % done, see `pollStatus` in app.js).
+
+        stage_started_wall.setdefault(stage, time.time())
         eta: float | None = None
-        started = stage_started_wall.get(stage)
-        if started is not None and overall > 1.0:
+        if overall > 1.0:
             elapsed = max(0.001, time.time() - job.started_at)
             remaining_frac = max(0.0, 1.0 - overall / 100.0)
             eta = (elapsed / max(0.0001, overall / 100.0)) * remaining_frac
 
-        with progress_lock:
+        delta = _sample_cpu_delta()
+        with job._lock:
+            job.cpu_seconds_used += delta
             if stage != job.stage:
                 job.stage = stage
-                stage_started_wall.setdefault(stage, time.time())
             job.stage_index = idx
             job.stage_total = total
-            # Monotonic: never let a delayed callback walk the bar backwards.
             if overall > job.progress_percent:
                 job.progress_percent = min(100.0, overall)
             if eta is not None:
@@ -382,48 +353,197 @@ def _run_render_job(
         if song is None:
             raise ValueError("`song` is required to render")
         cfg = resolve(cli_overrides=overrides, theme=overrides.get("theme"))
-        # Build AutoOpts from the resolved config, then layer the few extras
-        # the CLI Namespace would normally carry.
         import argparse
         from dataclasses import asdict as _asdict
         ns = argparse.Namespace(**_asdict(cfg))
         for k, v in overrides.items():
             setattr(ns, k, v)
         opts = opts_from_namespace(ns)
+        opts.theme_resolved = True
         opts.reveal = False  # never trigger Finder reveal from the web flow
+        with job._lock:
+            job.is_preview = bool(opts.preview)
+            cid = catalog_repo.id_for(clips)
+            job.cache_hit = catalog_repo.path_for_id(cid).is_file() and not opts.force_reanalyze
+
         out_path = output
         if out_path is None:
             out_dir = Path(cfg.output_dir).expanduser()
-            out_path = out_dir / f"aftermovie-{clips.resolve().name or 'edit'}.mp4"
+            stem = f"aftermovie-{clips.resolve().name or 'edit'}"
+            if opts.preview:
+                stem += "-preview"
+            out_path = out_dir / f"{stem}.mp4"
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Coarse-grained stage signposts — run_auto goes analyze → score →
-        # render (with prerender/assemble/mux inside render). We mark
-        # analyze/score here; the ProgressEvent callback drives the rest.
         _set_stage("analyze")
-        # `run_auto` runs analyze internally, but exposing per-Entry analyze
-        # progress is Phase E territory; for now we let analyze + score
-        # consume their cumulative 2 % budget atomically.
         result_path = run_auto(clips, song, out_path, opts, progress_cb=_on_progress)
-        job.output_path = str(result_path)
+        with job._lock:
+            if job.cancelled:
+                job.stage = "cancelled"
+                job.state = "cancelled"
+                job.current_ffmpeg_pid = None
+                return
+            job.output_path = str(result_path)
         _set_stage("done")
-        with progress_lock:
+        with job._lock:
             job.progress_percent = 100.0
             job.eta_s = 0.0
             job.current_ffmpeg_pid = None
-        job.state = "done"
-    except Exception as e:
-        tb = traceback.format_exc()
-        job.error = f"{type(e).__name__}: {e}"
-        for line in tb.splitlines():
-            job.log_tail.append(line)
-        with progress_lock:
-            job.stage = "error"
-            job.eta_s = None
-        job.state = "error"
+            job.state = "done"
+    except (Exception, SystemExit) as e:
+        with job._lock:
+            if job.cancelled:
+                job.stage = "cancelled"
+                job.state = "cancelled"
+                job.eta_s = None
+                job.current_ffmpeg_pid = None
+            else:
+                tb = traceback.format_exc()
+                job.error = f"{type(e).__name__}: {e}"
+                for line in tb.splitlines():
+                    job.log_tail.append(line)
+                job.stage = "error"
+                job.eta_s = None
+                job.current_ffmpeg_pid = None
+                job.state = "error"
     finally:
-        sys.stderr = saved_stderr
-        job.finished_at = time.time()
+        set_thread_log_sink(prev_sink)
+        with job._lock:
+            job.finished_at = time.time()
+
+
+def _run_render_plan_job(
+    job: RenderJob,
+    clips: Path,
+    plan: dict[str, Any],
+    output: Path | None,
+    preview: bool,
+) -> None:
+    """Worker thread: render a pre-built (possibly user-edited) Plan dict."""
+    import copy
+    import os
+    import tempfile
+    from aftermovie.effective_config import resolve
+    from aftermovie.ffmpeg_cmd import set_thread_log_sink
+    from aftermovie.pipeline_runner import (
+        AutoOpts,
+        PREVIEW_FPS,
+        _PREVIEW_RES_BY_ASPECT,
+        run_render_only,
+    )
+
+    def _log_sink(line: str) -> None:
+        with job._lock:
+            job.log_tail.append(line)
+
+    prev_sink = set_thread_log_sink(_log_sink)
+    cpu_start = time.process_time()
+    children_start = os.times()
+
+    def _sample_cpu_delta() -> float:
+        nonlocal cpu_start, children_start
+        cpu_now = time.process_time()
+        children_now = os.times()
+        delta = (cpu_now - cpu_start) + max(
+            0.0,
+            (children_now.children_user + children_now.children_system)
+            - (children_start.children_user + children_start.children_system),
+        )
+        cpu_start = cpu_now
+        children_start = children_now
+        return delta
+
+    def _on_progress(event: "Any") -> None:
+        stage = event.stage
+        idx = event.stage_index
+        total = max(1, event.stage_total or 1)
+        frac = max(0.0, min(1.0, event.fraction_in_stage))
+        per_step_frac = ((max(idx, 1) - 1) + frac) / total
+        stage_budget = RENDER_STAGE_WEIGHTS.get(stage, 0.0)
+        base = _STAGE_CUMULATIVE.get(stage, 0.0)
+        overall = base + stage_budget * per_step_frac
+        eta: float | None = None
+        if overall > 1.0:
+            elapsed = max(0.001, time.time() - job.started_at)
+            eta = (elapsed / max(0.0001, overall / 100.0)) * max(0.0, 1.0 - overall / 100.0)
+        delta = _sample_cpu_delta()
+        with job._lock:
+            job.cpu_seconds_used += delta
+            job.stage = stage
+            job.stage_index = idx
+            job.stage_total = total
+            if overall > job.progress_percent:
+                job.progress_percent = min(100.0, overall)
+            if eta is not None:
+                job.eta_s = max(0.0, eta)
+            if event.current_pid is not None:
+                job.current_ffmpeg_pid = event.current_pid
+
+    try:
+        render_plan = copy.deepcopy(plan)
+        render_plan["preview"] = bool(preview)
+        if preview:
+            aspect = str(render_plan.get("aspect") or "16:9")
+            render_plan["resolution"] = _PREVIEW_RES_BY_ASPECT.get(aspect, "854x480")
+            render_plan["fps"] = PREVIEW_FPS
+            render_plan["lut"] = None
+            render_plan["reframe"] = False
+
+        cfg = resolve()
+        out_path = output
+        if out_path is None:
+            out_dir = Path(cfg.output_dir).expanduser()
+            stem = f"aftermovie-{clips.resolve().name or 'edit'}"
+            if preview:
+                stem += "-preview"
+            out_path = out_dir / f"{stem}.mp4"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with job._lock:
+            job.is_preview = bool(preview)
+            job.cache_hit = True
+            job.stage = "prerender"
+            job.progress_percent = _STAGE_CUMULATIVE["prerender"]
+
+        with tempfile.TemporaryDirectory(prefix="aftermovie_plan_render_") as tmpdir:
+            plan_file = Path(tmpdir) / "plan.json"
+            plan_file.write_text(json.dumps(render_plan, indent=2))
+            opts = AutoOpts(reveal=False, preview=bool(preview))
+            result_path = run_render_only(plan_file, out_path, opts, progress_cb=_on_progress)
+
+        with job._lock:
+            if job.cancelled:
+                job.stage = "cancelled"
+                job.state = "cancelled"
+                job.current_ffmpeg_pid = None
+                return
+            job.output_path = str(result_path)
+            job.cpu_seconds_used += _sample_cpu_delta()
+            job.stage = "done"
+            job.progress_percent = 100.0
+            job.eta_s = 0.0
+            job.current_ffmpeg_pid = None
+            job.state = "done"
+    except (Exception, SystemExit) as e:
+        with job._lock:
+            if job.cancelled:
+                job.stage = "cancelled"
+                job.state = "cancelled"
+                job.eta_s = None
+                job.current_ffmpeg_pid = None
+            else:
+                tb = traceback.format_exc()
+                job.error = f"{type(e).__name__}: {e}"
+                for line in tb.splitlines():
+                    job.log_tail.append(line)
+                job.stage = "error"
+                job.eta_s = None
+                job.current_ffmpeg_pid = None
+                job.state = "error"
+    finally:
+        set_thread_log_sink(prev_sink)
+        with job._lock:
+            job.finished_at = time.time()
 
 
 def _run_import_job_subprocess(
@@ -514,54 +634,59 @@ def _run_import_job(
     through to each source's `list_in_range`. On `dry_run=True` we only count
     items via `list_in_range` and never call `copy_into`.
     """
-    saved_stderr = sys.stderr
-    sys.stderr = _LogCapture(job, saved_stderr if sys.stderr is not None else None)
+    from aftermovie.ffmpeg_cmd import set_thread_log_sink
+
+    def _log_sink(line: str) -> None:
+        with job._lock:
+            job.log_tail.append(line)
+
+    prev_sink = set_thread_log_sink(_log_sink)
     try:
         # First pass: discover items per source so we know the grand total.
         items_per_source: list[tuple[Any, list[Any]]] = []
         for src in sources:
             items = list(src.list_in_range(since, until))
             items_per_source.append((src, items))
-            job.total += len(items)
+            with job._lock:
+                job.total += len(items)
 
         if dry_run:
-            job.state = "done"
+            with job._lock:
+                job.state = "done"
             return
 
         dest_folder.mkdir(parents=True, exist_ok=True)
 
-        # base.copy_files signature: progress_cb(done, total, src_path) — fires
-        # once per file processed. We use `done` for live progress feedback,
-        # then fold the accurate copied/skipped/failed breakdown from
-        # CopyResult after each source finishes.
-        def _progress_cb(done: int, _total: int, _src: str | None = None) -> None:
-            # Provisional running count so the GUI's progress bar moves; the
-            # CopyResult fold below replaces it with the true breakdown.
-            job.copied = done
-
         for src, items in items_per_source:
             if not items:
                 continue
-            # Reset the provisional counter so we can fold this source cleanly.
-            before_done = job.copied
+            with job._lock:
+                before_done = job.copied
+
+            def _progress_cb(done: int, _total: int, _src: str | None = None, _base: int = before_done) -> None:
+                with job._lock:
+                    job.copied = _base + done
+
             result = src.copy_into(items, dest_folder, progress_cb=_progress_cb)
-            # Roll back the provisional in-flight count and apply the real
-            # breakdown from this source's CopyResult.
-            job.copied = before_done
-            if result is not None:
-                job.copied += getattr(result, "copied", 0)
-                job.skipped += getattr(result, "skipped", 0)
-                job.failed += getattr(result, "failed", 0)
-        job.state = "done"
-    except Exception as e:
+            with job._lock:
+                job.copied = before_done
+                if result is not None:
+                    job.copied += getattr(result, "copied", 0)
+                    job.skipped += getattr(result, "skipped", 0)
+                    job.failed += getattr(result, "failed", 0)
+        with job._lock:
+            job.state = "done"
+    except (Exception, SystemExit) as e:
         tb = traceback.format_exc()
-        job.error = f"{type(e).__name__}: {e}"
-        for line in tb.splitlines():
-            job.log_tail.append(line)
-        job.state = "error"
+        with job._lock:
+            job.error = f"{type(e).__name__}: {e}"
+            for line in tb.splitlines():
+                job.log_tail.append(line)
+            job.state = "error"
     finally:
-        sys.stderr = saved_stderr
-        job.finished_at = time.time()
+        set_thread_log_sink(prev_sink)
+        with job._lock:
+            job.finished_at = time.time()
 
 
 # ---- the service -----------------------------------------------------------
@@ -599,6 +724,10 @@ class SelectionService:
         self._render_runner = render_runner or _run_render_job
         # Same pattern for the import worker so tests can stub it out.
         self._import_runner = import_runner or _run_import_job
+        # O(1) thumb key -> source path index populated by `list_sources()`,
+        # eliminating the O(N²) rglob+ffprobe storm on thumbnail cache misses.
+        self._thumb_index: dict[str, Path] = {}
+        self._thumb_index_lock = threading.Lock()
 
     # ---- source discovery ----
 
@@ -620,8 +749,9 @@ class SelectionService:
 
         excluded = load_excluded(folder)
 
-        # First pass: group files by stem so we can detect paired Live Photos.
-        by_stem: dict[str, list[Path]] = {}
+        # First pass: group files by (parent, stem) so Live Photo pairing only
+        # matches siblings in the same directory.
+        by_stem: dict[tuple[Path, str], list[Path]] = {}
         for p in folder.rglob("*"):
             try:
                 if not p.is_file():
@@ -632,7 +762,7 @@ class SelectionService:
                 continue
             if _under_skipped_dir(p, folder):
                 continue
-            by_stem.setdefault(p.stem, []).append(p)
+            by_stem.setdefault((p.parent, p.stem), []).append(p)
 
         # Sets so we can identify Live Photo MOVs and stills that have a video pair.
         live_movs: set[str] = set()
@@ -641,23 +771,21 @@ class SelectionService:
             movs = [f for f in files if f.suffix in LIVE_PHOTO_VIDEO_EXTS]
             stills = [f for f in files if f.suffix in STILL_EXTS]
             if movs and stills:
-                # Treat the MOV as a Live Photo entry; hide the still companions.
                 for m in movs:
-                    live_movs.add(str(m))
+                    live_movs.add(str(m.resolve()))
                 for s in stills:
-                    paired_still_paths.add(str(s))
+                    paired_still_paths.add(str(s.resolve()))
 
-        # Allow both the case-sensitive VIDEO_EXTS set the analyzer uses AND a
-        # case-insensitive fallback so .lrv / .insv variants captured on other
-        # filesystems still show up.
         video_exts_ci = {e.lower() for e in VIDEO_EXTS}
         still_exts_ci = {".heic", ".heif", ".jpg", ".jpeg", ".png"}
 
         rows: list[SourceRow] = []
         seen_paths: set[str] = set()
+        new_thumb_index: dict[str, Path] = {}
         for files in by_stem.values():
             for p in files:
-                abs_p = str(p)
+                resolved = p.resolve()
+                abs_p = str(resolved)
                 if abs_p in seen_paths:
                     continue
                 if abs_p in paired_still_paths:
@@ -670,16 +798,18 @@ class SelectionService:
                     pass
                 else:
                     continue
-                kind = _kind_for(p, live_movs)
+                kind = _kind_for(resolved, live_movs)
                 try:
-                    size_b = p.stat().st_size
+                    size_b = resolved.stat().st_size
                 except OSError:
                     size_b = None
                 try:
-                    captured = captured_at_for(p)
+                    captured = captured_at_for(resolved)
                 except Exception:
                     captured = None
-                thumb_url = f"/thumbs/{thumb_cache_key(p)}.jpg"
+                key = thumb_cache_key(resolved)
+                new_thumb_index[key] = resolved
+                thumb_url = f"/thumbs/{key}.jpg"
                 rows.append(SourceRow(
                     path=abs_p,
                     name=p.name,
@@ -690,6 +820,9 @@ class SelectionService:
                     size_bytes=size_b,
                 ))
                 seen_paths.add(abs_p)
+
+        with self._thumb_index_lock:
+            self._thumb_index = new_thumb_index
 
         rows.sort(key=lambda r: (r.captured_at if r.captured_at is not None else float("inf"), r.name))
         return rows
@@ -767,19 +900,22 @@ class SelectionService:
     def thumb_for_key(self, key: str) -> bytes | None:
         """Return raw JPG bytes for the cached thumb keyed by `key`, or None.
 
-        If the cache file is missing we re-walk `clips_root` to find the
-        SourceRow whose thumb_url matches, then synthesize the thumb via
-        `thumb_path_for`. None means "no such thumb / read failed."
+        Uses the O(1) `_thumb_index` built by `list_sources()` first, falling
+        back to one refresh only when the key isn't indexed yet.
         """
         cache_dir = _thumbs_cache_dir()
         cached = cache_dir / f"{key}.jpg"
         if not cached.is_file():
-            for r in self.list_sources():
-                if r.thumb_url == f"/thumbs/{key}.jpg":
-                    p = thumb_path_for(Path(r.path))
-                    if p is not None:
-                        cached = p
-                    break
+            with self._thumb_index_lock:
+                src_path = self._thumb_index.get(key)
+            if src_path is None:
+                self.list_sources()
+                with self._thumb_index_lock:
+                    src_path = self._thumb_index.get(key)
+            if src_path is not None:
+                p = thumb_path_for(src_path)
+                if p is not None:
+                    cached = p
         if not cached.is_file():
             return None
         try:
@@ -827,36 +963,205 @@ class SelectionService:
         return job
 
     def status(self, job_id: str) -> dict[str, Any] | None:
-        """Snapshot of `job_id`'s state as a JSON-friendly dict, or None.
-
-        None means "no such job in this service's tracking dict" — the GUI
-        renders that as a 404. The `log_tail` is joined with newlines so
-        the response shape is the same one the HTTP handler produced before
-        the refactor.
-        """
+        """Snapshot of `job_id`'s state as a JSON-friendly dict, or None."""
         with self._jobs_lock:
             job = self._jobs.get(job_id)
         if job is None:
             return None
-        return {
-            "job_id": job.job_id,
-            "state": job.state,
-            "output_path": job.output_path,
-            "error": job.error,
-            "log_tail": "\n".join(job.log_tail),
-            "started_at": job.started_at,
-            "finished_at": job.finished_at,
-            # Phase A2/A3/A4 progress fields. Defaults are sensible for a
-            # job that hasn't yet emitted a progress event ("" stage,
-            # 0 percent, no ETA, no pid).
-            "stage": job.stage,
-            "stage_index": job.stage_index,
-            "stage_total": job.stage_total,
-            "progress_percent": job.progress_percent,
-            "eta_s": job.eta_s,
-            "current_ffmpeg_pid": job.current_ffmpeg_pid,
-            "cpu_seconds_used": job.cpu_seconds_used,
-        }
+        with job._lock:
+            log_lines = list(job.log_tail)
+            return {
+                "job_id": job.job_id,
+                "state": job.state,
+                "output_path": job.output_path,
+                "error": job.error,
+                "log_tail": "\n".join(log_lines),
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
+                "stage": job.stage,
+                "stage_index": job.stage_index,
+                "stage_total": job.stage_total,
+                "progress_percent": job.progress_percent,
+                "eta_s": job.eta_s,
+                "current_ffmpeg_pid": job.current_ffmpeg_pid,
+                "cpu_seconds_used": job.cpu_seconds_used,
+                "cache_hit": job.cache_hit,
+                "is_preview": job.is_preview,
+            }
+
+    def cancel_render(self, job_id: str) -> bool:
+        """Request cancellation of a running render job and terminate active ffmpeg."""
+        import os
+        import signal
+
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None:
+            return False
+        with job._lock:
+            if job.state != "running":
+                return False
+            job.cancelled = True
+            pid = job.current_ffmpeg_pid
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        return True
+
+    def output_path_for_job(self, job_id: str) -> Path | None:
+        """Return the rendered MP4 path for a completed job (for in-browser playback)."""
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None:
+            return None
+        with job._lock:
+            out = job.output_path
+        if not out:
+            return None
+        p = Path(out)
+        return p if p.is_file() else None
+
+    # ---- plan generation & editing (Phase 2) ----
+
+    def generate_plan(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Run cached analyze → score WITHOUT ffmpeg rendering; return the Plan."""
+        import argparse
+        from dataclasses import asdict as _asdict
+        from aftermovie.effective_config import resolve
+        from aftermovie.pipeline_runner import opts_from_namespace, run_plan_only
+
+        raw_excluded = body.get("excluded")
+        if isinstance(raw_excluded, list):
+            self.save_selection([p for p in raw_excluded if isinstance(p, str)])
+
+        song = self.song_default
+        if isinstance(body.get("song"), str) and body["song"]:
+            song = Path(body["song"]).expanduser().resolve()
+        if song is None or not song.is_file():
+            raise ValueError("Please select a song before generating a plan.")
+
+        overrides: dict[str, Any] = {}
+        for k in ALLOWED_RENDER_OVERRIDES:
+            if k in body and body[k] is not None:
+                overrides[k] = body[k]
+
+        cfg = resolve(cli_overrides=overrides, theme=overrides.get("theme"))
+        ns = argparse.Namespace(**_asdict(cfg))
+        for k, v in overrides.items():
+            setattr(ns, k, v)
+        opts = opts_from_namespace(ns)
+        opts.theme_resolved = True
+        opts.reveal = False
+        plan, cache_hit = run_plan_only(self.clips_root, song, opts)
+        return {"plan": plan, "cache_hit": cache_hit}
+
+    def edit_plan(self, ops: list[dict[str, Any]]) -> dict[str, Any]:
+        """Apply edit operations to the latest Plan for this folder and persist it.
+
+        Supported ops:
+          - `{op: "remove_entry", index}`
+          - `{op: "reorder", from_index, to_index}`
+          - `{op: "pin_toggle", index}`
+          - `{op: "set_transition", index, kind, duration_s?}`
+          - `{op: "exclude_source", source}`
+        """
+        import copy
+        from aftermovie.repos import catalog_repo, plan_repo
+
+        plan = self.latest_plan()
+        if plan is None:
+            raise ValueError("No plan exists yet — generate a plan first.")
+        entries = copy.deepcopy(plan.get("entries") or [])
+
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            kind = op.get("op")
+            if kind == "remove_entry":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                entries.pop(idx)
+            elif kind == "reorder":
+                src_i = int(op["from_index"])
+                dst_i = int(op["to_index"])
+                if not (0 <= src_i < len(entries)) or not (0 <= dst_i < len(entries)):
+                    raise ValueError(f"reorder ({src_i} -> {dst_i}) out of range")
+                item = entries.pop(src_i)
+                entries.insert(dst_i, item)
+            elif kind == "pin_toggle":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                entries[idx]["pinned"] = not bool(entries[idx].get("pinned", False))
+            elif kind == "set_transition":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                t_kind = str(op.get("kind") or "cut")
+                if t_kind not in ("cut", "crossfade", "whip"):
+                    raise ValueError(f"unsupported transition kind: {t_kind}")
+                t_dur = 0.0 if t_kind == "cut" else float(op.get("duration_s", 0.35))
+                tr: dict[str, Any] = {"kind": t_kind, "duration_s": max(0.0, min(0.9, t_dur))}
+                if t_kind == "whip":
+                    tr["direction"] = str(op.get("direction") or "wipeleft")
+                entries[idx]["transition_in"] = tr
+            elif kind == "exclude_source":
+                src = str(op.get("source") or "")
+                entries = [
+                    e for e in entries
+                    if e.get("source") != src and e.get("origin_still") != src
+                ]
+            else:
+                raise ValueError(f"unknown plan edit op: {kind}")
+
+        # Recompute monotonic beat times + outro fade on the final entry.
+        t_cursor = 0.0
+        for idx, e in enumerate(entries):
+            e["beat_time_s"] = round(t_cursor, 4)
+            dur = float(e.get("out_duration_s") or 1.5)
+            t_cursor += dur
+            if idx == 0 and isinstance(e.get("transition_in"), dict):
+                e["transition_in"] = {"kind": "cut", "duration_s": 0.0}
+            if idx == len(entries) - 1:
+                e["fade_out_s"] = round(min(1.0, dur * 0.6), 3)
+            else:
+                e.pop("fade_out_s", None)
+
+        updated = copy.deepcopy(plan)
+        updated["entries"] = entries
+        updated["target_length_s"] = round(t_cursor, 2)
+        cid = catalog_repo.id_for(self.clips_root)
+        tag = updated.setdefault("_aftermovie", {})
+        tag["catalog_id"] = cid
+        pid = tag.get("plan_id") or updated.get("plan_id") or f"edited-{uuid.uuid4().hex[:8]}"
+        tag["plan_id"] = pid
+        plan_repo.save_raw(pid, updated)
+        return updated
+
+    def start_render_plan(self, body: dict[str, Any]) -> RenderJob:
+        """Render the latest (possibly edited) Plan directly without re-scoring."""
+        plan = self.latest_plan()
+        if plan is None or not plan.get("entries"):
+            raise ValueError("No plan available to render — generate a plan first.")
+        output: Path | None = None
+        if isinstance(body.get("output"), str) and body["output"]:
+            output = Path(body["output"]).expanduser().resolve()
+        preview = bool(body.get("preview", False))
+
+        job = RenderJob(job_id=str(uuid.uuid4()), is_preview=preview, cache_hit=True)
+        with self._jobs_lock:
+            self._jobs[job.job_id] = job
+        worker = threading.Thread(
+            target=_run_render_plan_job,
+            args=(job, self.clips_root, plan, output, preview),
+            name=f"render-plan-{job.job_id[:8]}",
+            daemon=True,
+        )
+        worker.start()
+        return job
 
     # ---- song picker (D1-D4) ----
 
@@ -952,12 +1257,14 @@ class SelectionService:
         p = Path(path).expanduser().resolve()
         if not p.is_file():
             raise ValueError(f"song path is not a file: {p}")
+        if p.suffix.lower() not in AUDIO_EXTS:
+            raise ValueError(f"unsupported audio extension: {p.suffix}")
 
         cache_path = self._song_cache_path(p)
         if cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text())
-                if isinstance(cached, dict) and "duration_s" in cached:
+                if isinstance(cached, dict) and "duration_s" in cached and "sections" in cached:
                     return cached
             except (OSError, json.JSONDecodeError):
                 pass  # fall through to re-analyze
@@ -971,7 +1278,9 @@ class SelectionService:
         payload: dict[str, Any] = {
             "duration_s": float(analysis.get("duration_s") or 0.0),
             "tempo_bpm": float(analysis.get("tempo_bpm") or 0.0),
+            "intro_end_s": float(analysis.get("intro_end_s") or 0.0),
             "energy_curve_samples": samples,
+            "sections": list(analysis.get("sections") or []),
         }
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1120,13 +1429,19 @@ class SelectionService:
         `source_names` selects which `ImportSource`s to drive; unknown names
         are silently dropped so a stale GUI selection doesn't error out.
         """
-        from datetime import datetime as _dt
+        from datetime import datetime as _dt, time as _time
 
         from aftermovie.import_sources import all_sources  # local: lazy
 
         # Date parsing — fromisoformat raises ValueError on garbage like "tomorrow".
+        # For bare YYYY-MM-DD `until` dates, extend to end-of-day (23:59:59.999999)
+        # so clips captured ON the `until` date are included (matches CLI).
         since_dt = _dt.fromisoformat(since)
         until_dt = _dt.fromisoformat(until)
+        if len(until.strip()) == 10:
+            until_dt = _dt.combine(until_dt.date(), _time.max)
+        if until_dt < since_dt:
+            raise ValueError(f"until ({until}) must not be before since ({since})")
 
         if not source_names:
             raise ValueError("at least one source name is required")
@@ -1174,24 +1489,21 @@ class SelectionService:
         return job
 
     def import_status(self, job_id: str) -> dict[str, Any] | None:
-        """Snapshot of import `job_id` as a JSON-friendly dict, or None.
-
-        Shape matches the HTTP contract the GUI is hard-coded against:
-        `{job_id, state, copied, skipped, failed, total, dest_folder,
-        error, log_tail}`. None → the HTTP Adapter renders 404.
-        """
+        """Snapshot of import `job_id` as a JSON-friendly dict, or None."""
         with self._import_jobs_lock:
             job = self._import_jobs.get(job_id)
         if job is None:
             return None
-        return {
-            "job_id": job.job_id,
-            "state": job.state,
-            "copied": job.copied,
-            "skipped": job.skipped,
-            "failed": job.failed,
-            "total": job.total,
-            "dest_folder": job.dest_folder,
-            "error": job.error,
-            "log_tail": "\n".join(job.log_tail),
-        }
+        with job._lock:
+            log_lines = list(job.log_tail)
+            return {
+                "job_id": job.job_id,
+                "state": job.state,
+                "copied": job.copied,
+                "skipped": job.skipped,
+                "failed": job.failed,
+                "total": job.total,
+                "dest_folder": job.dest_folder,
+                "error": job.error,
+                "log_tail": "\n".join(log_lines),
+            }

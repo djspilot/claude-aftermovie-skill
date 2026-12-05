@@ -20,6 +20,8 @@ Layout:
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -96,8 +98,17 @@ def load_plan(plan_id: str) -> dict[str, Any]:
 # ---- render jobs (no repo abstraction — simple enough as-is) --------------
 
 def save_job(job_id: str, job: dict[str, Any]) -> Path:
-    p = render_dir() / f"{job_id}.json"
-    p.write_text(json.dumps(job, indent=2))
+    d = render_dir()
+    p = d / f"{job_id}.json"
+    fd, tmp_name = tempfile.mkstemp(dir=str(d), prefix=f".{job_id}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(job, fh, indent=2)
+        os.replace(tmp_path, p)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return p
 
 

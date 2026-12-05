@@ -16,11 +16,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from aftermovie import config
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> Path:
+    """Atomically write `data` as formatted JSON to `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.stem}.", suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 # ---- path helpers (kept private; callers go through the repos) -------------
@@ -120,8 +139,7 @@ class CatalogRepository:
         cid = self.id_for(folder)
         catalog.setdefault("_aftermovie", {})["catalog_id"] = cid
         p = self.path_for_id(cid)
-        p.write_text(json.dumps(catalog, indent=2))
-        return p
+        return _atomic_write_json(p, catalog)
 
     def copy_into(self, catalog_id: str, dest: Path) -> None:
         """Copy the cached catalog into a workdir for the score stage."""
@@ -136,8 +154,7 @@ class CatalogRepository:
         not by folder. Everywhere else, prefer `put(folder, catalog)`.
         """
         p = self.path_for_id(catalog_id)
-        p.write_text(json.dumps(catalog, indent=2))
-        return p
+        return _atomic_write_json(p, catalog)
 
 
 # ---- PlanRepository --------------------------------------------------------
@@ -202,8 +219,7 @@ class PlanRepository:
         tag["catalog_id"] = catalog_id
         tag["plan_id"] = pid
         p = self.path_for_id(pid)
-        p.write_text(json.dumps(plan, indent=2))
-        return p
+        return _atomic_write_json(p, plan)
 
     def save_raw(self, plan_id: str, plan: dict[str, Any]) -> Path:
         """Persist a Plan by an already-known id (no stamping).
@@ -213,8 +229,7 @@ class PlanRepository:
         field for backward compat with existing JSON files on disk.
         """
         p = self.path_for_id(plan_id)
-        p.write_text(json.dumps(plan, indent=2))
-        return p
+        return _atomic_write_json(p, plan)
 
     def get_latest_for_catalog(self, catalog_id: str) -> dict[str, Any] | None:
         """Return the most-recently-modified Plan tagged with this catalog_id.

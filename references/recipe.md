@@ -40,7 +40,7 @@ High raw scores alone aren't enough to make a good montage. Before and during be
 1. **Per-source cap (`moments_per_source`)** — limits how many cuts one source file can contribute (default `1` for rich variety; increase via `--moments-per-source` or the GUI drawer for small folders).
 2. **Perceptual & semantic deduplication** — computes dHash/pHash and optional MobileNetV3 embeddings so near-identical takes or bursts of the same shot aren't placed back-to-back (tunable via `--visual-dup-threshold`).
 3. **Capture-time burst suppression (`burst_window_s`)** — avoids packing multiple cuts recorded within a few seconds of each other unless they are genuinely distinct.
-4. **Chronological & narrative flow** — prefers gentle forward chronological progression (or strict chronological order with `--strict-chronological`) and pairs compatible portrait stills into side-by-side duo collages in landscape edits.
+4. **Human storytelling arc & visual rhythm** — prefers forward chronological flow (or pure capture order with `--strict-chronological`), breaks up runs of 3+ static stills with nearby video clips, weaves face/people shots naturally through long scenery stretches, builds the climax *ascending* toward the finale, and finishes on a warm human closing shot (face, favorite, or calm scenic frame) for the fade-to-black. Peak moments (HiLights, cheers/laughs, jump impacts, and close-up faces) are re-centered ~42% into their slot so setup and reaction stay intact, while `audio_peak` moments prefer longer breathing slots (`>= 1.35s`) with curved 120ms/180ms audio edges.
 
 ## Song structure & pacing
 

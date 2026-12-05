@@ -40,7 +40,12 @@ from aftermovie.render.chip import detect_chip
 from aftermovie.render.pipeline import cmd_render
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.repos import PlanIdOpts, catalog_repo, plan_repo
-from aftermovie.score.scorer import _infer_clips_root, build_plan, mark_drop_punches
+from aftermovie.score.scorer import (
+    _infer_clips_root,
+    build_plan,
+    mark_audio_storytelling,
+    mark_drop_punches,
+)
 from aftermovie.score.song import analyze_song, choose_song_start, snap_length_to_phrase
 
 # Match the CLI: load the env file into the process env on import so render-
@@ -210,6 +215,7 @@ def propose_plan(
     phrase_snap: bool | None = None,
     drop_punch: bool | None = None,
     auto_titles: bool = False,
+    chapters: bool = False,
     title_text: str | None = None,
     preview: bool | None = None,
     seed: int = 0,
@@ -286,15 +292,19 @@ def propose_plan(
 
     entries = build_plan(catalog, song, target_len=target,
                          no_speed_ramp=cfg.no_speed_ramp, **build_kwargs)
+    resolved_titles = list(titles or [])
+    if chapters:
+        from aftermovie.render.titles import auto_chapter_titles
+        resolved_titles = auto_chapter_titles(entries) + resolved_titles
     if cfg.transitions in ("auto", "soft"):
         decide_transitions(entries, song, mode=cfg.transitions)
+    mark_audio_storytelling(entries)
     drop_punch_enabled = (
         ((cfg.theme or "").strip().lower() == "punchy")
         if cfg.drop_punch is None else bool(cfg.drop_punch)
     )
     mark_drop_punches(entries, song, enabled=drop_punch_enabled)
 
-    resolved_titles = list(titles or [])
     if auto_titles:
         from aftermovie.render.titles import auto_trip_titles
         resolved_titles = auto_trip_titles(catalog, clips_root, title_text=title_text) + resolved_titles

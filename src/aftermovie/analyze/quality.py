@@ -104,6 +104,51 @@ def exposure_per_second(path: Path, duration: float, fps: float) -> list[float]:
     return out
 
 
+def color_stats_per_second(
+    path: Path, duration: float, fps: float,
+) -> tuple[list[float], list[float]]:
+    """Per-second `(saturation_per_s, contrast_per_s)` in `[0, 1]` via OpenCV.
+
+    Used by the planner to gently harmonize mixed-camera clips (iPhone vs GoPro
+    vs flat DJI drone profiles) toward the folder's median saturation and
+    contrast without flattening deliberate stylistic looks. Returns `([], [])`
+    when cv2 is unavailable.
+    """
+    cv2 = _CV2.require()
+    if cv2 is None:
+        return [], []
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return [], []
+    sats: list[float] = []
+    conts: list[float] = []
+    try:
+        n_sec = max(1, int(duration))
+        step = max(1, int(round(fps)))
+        next_target = 0
+        cur = 0
+        emitted = 0
+        while emitted < n_sec:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if cur == next_target:
+                if frame.ndim == 3:
+                    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+                    sats.append(round(float(hsv[:, :, 1].mean()) / 255.0, 4))
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                else:
+                    sats.append(0.0)
+                    gray = frame
+                conts.append(round(min(1.0, float(gray.std()) / 80.0), 4))
+                emitted += 1
+                next_target += step
+            cur += 1
+    finally:
+        cap.release()
+    return sats, conts
+
+
 def _load_grayscale_image(path: Path):
     """Load `path` as a 2D uint8 grayscale numpy array, supporting HEIC/HEIF via PIL."""
     cv2 = _CV2.require()

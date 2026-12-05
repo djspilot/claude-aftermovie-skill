@@ -106,6 +106,75 @@ def auto_trip_titles(
     return [card]
 
 
+def auto_chapter_titles(
+    entries: list[dict[str, Any]],
+    *,
+    min_spacing_s: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Detect multi-day transitions across `entries` and generate lower-third chapter cards.
+
+    For multi-day trips (2+ distinct capture dates in EXIF `captured_at`), emits
+    subtle `lower_third` cards (`DAY 1`, `DAY 2`, … with date subtitle `JUL 12`)
+    at the first cut of each new day and stamps `chapter_start=True` on subsequent
+    day-boundary entries so transitions can insert a brief `fadeblack` breath.
+    Returns `[]` for single-day or undated folders.
+    """
+    from datetime import date, datetime
+
+    valid_days: set[date] = set()
+    for e in entries:
+        ts = e.get("captured_at")
+        if isinstance(ts, (int, float)) and float(ts) > 946684800:
+            valid_days.add(datetime.fromtimestamp(float(ts)).date())
+    if len(valid_days) < 2:
+        return []
+
+    day_order = sorted(valid_days)
+    day_index = {d: idx + 1 for idx, d in enumerate(day_order)}
+
+    cards: list[dict[str, Any]] = []
+    seen: set[date] = set()
+    last_card_t = -999.0
+
+    # Index 0 may be a hoisted trailer hook from a later day; start chapter
+    # tracking at index 1 if index 0's date is newer than index 1's date.
+    start_idx = 0
+    if len(entries) >= 2:
+        ts0 = entries[0].get("captured_at")
+        ts1 = entries[1].get("captured_at")
+        if (isinstance(ts0, (int, float)) and isinstance(ts1, (int, float))
+                and float(ts0) > float(ts1)):
+            start_idx = 1
+
+    for idx in range(start_idx, len(entries)):
+        e = entries[idx]
+        ts = e.get("captured_at")
+        if not isinstance(ts, (int, float)) or float(ts) <= 946684800:
+            continue
+        dt = datetime.fromtimestamp(float(ts))
+        d = dt.date()
+        if d in seen:
+            continue
+        beat_t = float(e.get("beat_time_s", 0.0))
+        if beat_t - last_card_t < min_spacing_s:
+            continue
+        seen.add(d)
+        day_num = day_index[d]
+        sub = dt.strftime("%b %d").upper().replace(" 0", " ")
+        if cards and idx > 0:
+            e["chapter_start"] = True
+        cards.append({
+            "kind": "chapter",
+            "text": f"DAY {day_num}",
+            "subtitle": sub,
+            "at_s": round(beat_t, 3),
+            "duration_s": 2.2,
+            "layout": "lower_third",
+        })
+        last_card_t = beat_t
+    return cards
+
+
 def render_title_png(text: str, theme: str, frame_w: int, frame_h: int,
                      out_path: Path, *, subtitle: str = "",
                      layout: str = "center") -> Path:

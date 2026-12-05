@@ -13,7 +13,7 @@ from aftermovie.analyze.embedding import cosine
 from aftermovie.analyze.faces import face_prominence
 from aftermovie.config import DEFAULT_TARGET_LEN_S, MIN_CLIP_S
 from aftermovie.ffmpeg_cmd import log
-from aftermovie.render.titles import auto_trip_titles
+from aftermovie.render.titles import auto_chapter_titles, auto_trip_titles
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.score import components as sc
 from aftermovie.score.components import ScoreComponent
@@ -928,6 +928,29 @@ def _arrange_human_arc(
     body = [p for p in sorted_picks if id(p) not in reserved_ids]
     body = _smooth_human_rhythm(body, by_source)
 
+    # Establishing shot opener: right after the opening hook, prefer a calm,
+    # sharp wide/scenic shot at body[0] if one sits in the first 3 body shots
+    # ("Hook → Where we are → Action & People").
+    if hook_pick is not None and len(body) >= 3:
+        def _is_establishing(c: Candidate) -> bool:
+            rs = set(c.reasons or ())
+            if rs & {"face_closeup", "blurry", "poor_exposure"}:
+                return False
+            src = by_source.get(c.source) or {}
+            mot = src.get("motion_energy") or []
+            if mot:
+                s0, s1 = int(c.start_s), max(int(c.start_s) + 1, int(math.ceil(c.end_s)))
+                seg = mot[s0:s1] or mot
+                if (sum(float(v) for v in seg) / max(len(seg), 1)) > 0.45:
+                    return False
+            return True
+
+        if not _is_establishing(body[0]):
+            for j in range(1, min(3, len(body))):
+                if _is_establishing(body[j]):
+                    body[0], body[j] = body[j], body[0]
+                    break
+
     new_order = (
         ([hook_pick] if hook_pick is not None else [])
         + body
@@ -1438,6 +1461,18 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
         if (expo := c.get("exposure_per_s") or [])
     ]
     target_luma = sorted(_clip_lumas)[len(_clip_lumas) // 2] if _clip_lumas else None
+    _clip_sats = [
+        sum(sat) / len(sat)
+        for c in catalog["clips"]
+        if (sat := c.get("saturation_per_s") or []) and (sum(sat) / len(sat)) >= 0.08
+    ]
+    target_sat = sorted(_clip_sats)[len(_clip_sats) // 2] if _clip_sats else None
+    _clip_conts = [
+        sum(ct) / len(ct)
+        for c in catalog["clips"]
+        if (ct := c.get("contrast_per_s") or [])
+    ]
+    target_contrast = sorted(_clip_conts)[len(_clip_conts) // 2] if _clip_conts else None
 
     plan_entries: list[dict[str, Any]] = []
     for beat_t, pick in picks:
@@ -1491,6 +1526,23 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
             window = expo[start_i:end_i] or expo
             win_mean = sum(window) / len(window)
             luma_offset = max(-0.08, min(0.08, (target_luma - win_mean) * 0.5))
+        # Camera color/contrast harmony (bounded ±10% sat, ±8% contrast; preserves B&W).
+        sat_mult = 1.0
+        sats = src_clip.get("saturation_per_s") or []
+        if target_sat is not None and sats:
+            sw = sats[start_i:end_i] or sats
+            sm = sum(sw) / len(sw)
+            if sm >= 0.08:
+                raw_sat = 1.0 + ((target_sat / sm) - 1.0) * 0.45
+                sat_mult = max(0.90, min(1.10, raw_sat))
+        contrast_mult = 1.0
+        conts = src_clip.get("contrast_per_s") or []
+        if target_contrast is not None and conts:
+            cw = conts[start_i:end_i] or conts
+            cm = sum(cw) / len(cw)
+            if cm >= 0.05:
+                raw_ct = 1.0 + ((target_contrast / cm) - 1.0) * 0.40
+                contrast_mult = max(0.92, min(1.08, raw_ct))
         entry_dict: dict[str, Any] = {
             "source": pick.source,
             "start_s": pick.start_s,
@@ -1505,6 +1557,8 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
             "components": dict(pick.components),
             "audio_interest": audio_interest,
             "luma_offset": round(luma_offset, 4),
+            "sat_mult": round(sat_mult, 3),
+            "contrast_mult": round(contrast_mult, 3),
             "stabilize": stab,
             "source_width": int(src_clip.get("width", 1920)),
             "source_height": int(src_clip.get("height", 1080)),
@@ -1659,6 +1713,59 @@ def mark_drop_punches(
     return marked
 
 
+def mark_audio_storytelling(
+    entries: list[dict[str, Any]],
+    *,
+    max_spotlights: int = 2,
+    min_spotlight_spacing_s: float = 12.0,
+    jcut_duration_s: float = 0.25,
+) -> tuple[int, int]:
+    """Stamp hero audio spotlight dips (`audio_spotlight`) and audio J-cuts (`j_cut_s`).
+
+    - Up to `max_spotlights` strongest genuine human reaction/laughter cuts
+      (`audio_peak` + `audio_interest >= 0.45`, spaced `>= 12s`) get
+      `audio_spotlight=True` so the music swells down smoothly by -5 dB during
+      those unforgettable moments.
+    - Genuine `audio_peak` cuts at `idx >= 1` with `audio_interest >= 0.45`,
+      `start_s >= 0.30`, and a non-peak predecessor get `j_cut_s=0.25` so
+      incoming laughter/cheers softly lead the picture change.
+    Returns `(n_spotlights, n_jcuts)`.
+    """
+    candidates: list[tuple[float, int, dict[str, Any]]] = []
+    n_jcuts = 0
+    for idx, e in enumerate(entries):
+        if e.get("origin_still") or e.get("is_still"):
+            continue
+        reasons = set(e.get("reasons") or ())
+        interest = float(e.get("audio_interest") or 0.0)
+        dur = float(e.get("out_duration_s") or 0.0)
+        if "audio_peak" not in reasons or interest < 0.45:
+            continue
+        if dur >= 1.0:
+            rank = interest * 2.0 + float(e.get("score") or 0.0) * 0.25
+            candidates.append((rank, idx, e))
+        if idx >= 1 and float(e.get("start_s") or 0.0) >= jcut_duration_s + 0.05:
+            prev_reasons = set(entries[idx - 1].get("reasons") or ())
+            if "audio_peak" not in prev_reasons:
+                e["j_cut_s"] = round(jcut_duration_s, 3)
+                n_jcuts += 1
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    chosen_times: list[float] = []
+    n_spotlights = 0
+    for _rank, _idx, e in candidates:
+        if n_spotlights >= max_spotlights:
+            break
+        bt = float(e.get("beat_time_s") or 0.0)
+        if any(abs(bt - ct) < min_spotlight_spacing_s for ct in chosen_times):
+            continue
+        e["audio_spotlight"] = True
+        chosen_times.append(bt)
+        n_spotlights += 1
+
+    return n_spotlights, n_jcuts
+
+
 def _infer_clips_root(catalog: dict[str, Any]) -> Path | None:
     """Best-effort guess at the clips folder a catalog was built from.
 
@@ -1777,9 +1884,25 @@ def cmd_score(args: argparse.Namespace) -> None:
         stabilize=bool(getattr(args, "stabilize", False)),
         start_s=explicit_start,
     )
+    titles: list[dict] = []
+    title_flag = getattr(args, "titles", None)
+    raw_kinds = (
+        [k.strip().lower() for k in title_flag.split(",") if k.strip()]
+        if title_flag else []
+    )
+    if "chapters" in raw_kinds:
+        chapter_cards = auto_chapter_titles(entries)
+        if chapter_cards:
+            titles.extend(chapter_cards)
+            log(f"  chapters: generated {len(chapter_cards)} day chapter card(s)")
+
     tmode = getattr(args, "transitions", "cut")
     if tmode in ("auto", "soft"):
         decide_transitions(entries, song, mode=tmode)
+
+    n_spot, n_jc = mark_audio_storytelling(entries)
+    if n_spot or n_jc:
+        log(f"  audio storytelling: {n_spot} hero spotlight dip(s), {n_jc} J-cut(s)")
 
     # Drop-hit micro zoom-punch: on by default for `punchy` theme unless
     # suppressed with `--no-drop-punch`, or opt-in on any theme with `--drop-punch`.
@@ -1841,14 +1964,11 @@ def cmd_score(args: argparse.Namespace) -> None:
             f"of {target_len:.1f}s — {unique} unique sources at "
             f"source_cap={cap}. {hint}")
 
-    titles: list[dict] = []
-    title_flag = getattr(args, "titles", None)
     if title_flag:
-        raw_kinds = [k.strip().lower() for k in title_flag.split(",") if k.strip()]
         if "auto" in raw_kinds:
-            titles.extend(auto_trip_titles(
+            titles = auto_trip_titles(
                 catalog, clips_root, title_text=getattr(args, "title_text", None),
-            ))
+            ) + titles
         for kind in raw_kinds:
             if kind in ("intro", "outro"):
                 titles.append({"kind": kind, "text": getattr(args, "title_text", "") or "",

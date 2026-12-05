@@ -107,8 +107,8 @@ def decide_transitions(entries: list[dict[str, Any]],
         }
 
     # Whip on the highest-scoring entry in each 8-cut block, max 3 whips total.
-    # Avoid whips on static stills (origin_still present): use a soft crossfade
-    # instead so photos don't get harsh horizontal wipe artifacts.
+    # Avoid whips on static stills (origin_still present) and never place two
+    # whips back-to-back (anti-whiplash). Alternate direction cleanly per whip.
     whips = 0
     for block_start in range(0, n, 8):
         if whips >= 3:
@@ -120,19 +120,42 @@ def decide_transitions(entries: list[dict[str, Any]],
         if best_i == 0:
             continue  # nothing to transition INTO at index 0
         prev_e = entries[best_i - 1]
-        if best_e.get("origin_still") or prev_e.get("origin_still"):
+        prev_kind = (prev_e.get("transition_in") or {}).get("kind") or "cut"
+        if (best_e.get("origin_still") or prev_e.get("origin_still")
+                or prev_kind == "whip"):
             entries[best_i]["transition_in"] = {
                 "kind": "crossfade",
                 "duration_s": _fit_tdur(0.5, beat_gap, best_e, prev_e),
             }
             continue
-        direction = "wipeleft" if best_i % 2 == 0 else "wiperight"
+        direction = "wipeleft" if whips % 2 == 0 else "wiperight"
         entries[best_i]["transition_in"] = {
             "kind": "whip",
             "duration_s": _fit_tdur(0.5, beat_gap, best_e, prev_e),
             "direction": direction,
         }
         whips += 1
+
+    # Chapter-boundary breath (fadeblack) and extreme exposure-jump softening
+    # so dark→snow cuts don't flash-blind the viewer.
+    for i in range(1, n):
+        e = entries[i]
+        prev_e = entries[i - 1]
+        if e.get("chapter_start"):
+            e["transition_in"] = {
+                "kind": "fadeblack",
+                "duration_s": _fit_tdur(1.1, beat_gap, e, prev_e),
+            }
+            continue
+        cur_kind = (e.get("transition_in") or {}).get("kind") or "cut"
+        if cur_kind == "cut":
+            la = float(prev_e.get("luma_offset") or 0.0)
+            lb = float(e.get("luma_offset") or 0.0)
+            if abs(la - lb) >= 0.12:
+                e["transition_in"] = {
+                    "kind": "crossfade",
+                    "duration_s": _fit_tdur(0.45, beat_gap, e, prev_e),
+                }
 
 
 _PEAK_REASONS = {"high_accel_jump", "motion_peak", "hilight_tag", "audio_peak"}
@@ -173,8 +196,11 @@ def _decide_soft(entries: list[dict[str, Any]],
         score = float(e.get("score", 0))
         reasons = set(e.get("reasons", []) or [])
 
-        # Structural section transition (intro->verse or drop->outro): dip-to-black.
-        if section_dip_times and any(abs(beat_t - st) < 0.6 for st in section_dip_times):
+        # Structural section transition (intro->verse or drop->outro) or multi-day
+        # chapter boundary: gentle dip-to-black breath.
+        if e.get("chapter_start") or (
+            section_dip_times and any(abs(beat_t - st) < 0.6 for st in section_dip_times)
+        ):
             e["transition_in"] = {
                 "kind": "fadeblack",
                 "duration_s": _fit_tdur(1.1, beat_gap, e, prev_e),

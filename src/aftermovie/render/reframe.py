@@ -8,6 +8,19 @@ from __future__ import annotations
 
 
 
+def _apply_deadzone(values: list[float], threshold: float = 0.04) -> list[float]:
+    """Suppress tiny sub-4% frame-to-frame face jitter so reframing never wobbles."""
+    if len(values) < 2:
+        return list(values)
+    out = [values[0]]
+    for v in values[1:]:
+        if abs(v - out[-1]) < threshold:
+            out.append(out[-1])
+        else:
+            out.append(v)
+    return out
+
+
 def _smooth(values: list[float], alpha: float = 0.4) -> list[float]:
     """Simple exponential smoothing."""
     if not values:
@@ -37,7 +50,7 @@ def crop_x_expr_for_entry(entry: dict, source_w: int, source_h: int,
         if f and f.get("cx") is not None:
             last = float(f["cx"])
         centers.append(last)
-    centers = _smooth(centers, alpha=0.4)
+    centers = _smooth(_apply_deadzone(centers, threshold=0.04), alpha=0.4)
 
     # Width of the crop window in source pixels (we want target_w/target_h aspect).
     target_aspect = target_w / target_h

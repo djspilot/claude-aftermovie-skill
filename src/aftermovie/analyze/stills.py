@@ -302,7 +302,11 @@ def materialize_still(path: Path, duration_s: float = DEFAULT_STILL_DURATION_S,
     fps = 30
     n_frames = max(2, int(round(duration_s * fps)))
     variant, seed = _pick_still_variant(path, w, h)
-    spec = _build_still_filter(variant, seed, n_frames, fps, w, h)
+    # Face-aware Ken Burns: when MediaPipe is available, aim zoompan toward
+    # the primary face (with slight headroom) instead of blindly centering.
+    from aftermovie.analyze.faces import detect_face_focus
+    focus = detect_face_focus(png_path)
+    spec = _build_still_filter(variant, seed, n_frames, fps, w, h, focus=focus)
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-loop", "1", "-i", str(png_path),
            "-t", f"{duration_s:.3f}", "-vf", spec.chain, "-an",

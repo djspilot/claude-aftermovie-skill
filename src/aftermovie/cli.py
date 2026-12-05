@@ -175,7 +175,8 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
                         "soft = short crossfade on every cut. "
                         "Env: AFTERMOVIE_TRANSITIONS.")
     p.add_argument("--titles", default=None,
-                   help="auto (derive title + EXIF date range from folder), or comma-separated intro,outro.")
+                   help="auto (folder + EXIF dates), chapters (multi-day DAY 1/DAY 2 lower-thirds), "
+                        "or comma-separated intro,outro (e.g. auto,chapters).")
     p.add_argument("--title-text", default=None,
                    help="Title text applied to intro/outro/auto cards.")
     p.add_argument("--no-reframe", dest="no_reframe",

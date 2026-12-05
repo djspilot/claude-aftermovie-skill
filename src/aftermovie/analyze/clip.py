@@ -18,6 +18,7 @@ from aftermovie.analyze.faces import detect_per_second
 from aftermovie.analyze.motion import measure_motion_energy
 from aftermovie.analyze.parallel import choose_max_workers, parallel_analyze
 from aftermovie.analyze.quality import (
+    color_stats_per_second,
     exposure_for_image,
     exposure_per_second,
     sharpness_for_image,
@@ -150,9 +151,12 @@ def analyze_clip(path: Path, origin_still: Path | None = None) -> ClipInfo | Non
         e_val = exposure_for_image(origin_still)
         sharpness = [s_val] if s_val is not None else []
         exposure = [e_val] if e_val is not None else []
+        saturation: list[float] = []
+        contrast: list[float] = []
     else:
         sharpness = sharpness_per_second(path, duration, fps)
         exposure = exposure_per_second(path, duration, fps)
+        saturation, contrast = color_stats_per_second(path, duration, fps)
     # Perceptual hash: hash the origin still if this clip was materialized
     # from one, otherwise hash a midpoint frame of the video.
     phash = compute_phash(origin_still if origin_still is not None else path)
@@ -192,6 +196,8 @@ def analyze_clip(path: Path, origin_still: Path | None = None) -> ClipInfo | Non
         face_bboxes=face_bboxes,
         sharpness_per_s=sharpness,
         exposure_per_s=exposure,
+        saturation_per_s=saturation,
+        contrast_per_s=contrast,
         phash=phash,
         embedding=embedding,
         origin_still=str(origin_still) if origin_still is not None else None,

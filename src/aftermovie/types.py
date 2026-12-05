@@ -43,6 +43,8 @@ class ClipInfo:
     face_bboxes: list[dict | None] = field(default_factory=list)
     sharpness_per_s: list[float] = field(default_factory=list)
     exposure_per_s: list[float] = field(default_factory=list)
+    saturation_per_s: list[float] = field(default_factory=list)
+    contrast_per_s: list[float] = field(default_factory=list)
     # Perceptual hash of a representative frame (8x8 dHash, 16-char hex) or
     # None if hashing failed / deps unavailable. See analyze/duplicates.py.
     phash: str | None = None

@@ -158,3 +158,49 @@ def detect_per_second(path: Path, duration_s: float) -> list[dict[str, Any] | No
     while len(results) < n_sec:
         results.append(None)
     return results
+
+
+def detect_face_focus(image_path: Path) -> tuple[float, float] | None:
+    """Return normalized `(cx, cy)` focus point for the most prominent face in a still image.
+
+    Applies a small upward headroom bias (`cy - 0.05`, clamped to `[0.22, 0.82]`)
+    so Ken Burns zooms frame faces near the rule-of-thirds upper line rather than
+    chopping off foreheads. Returns `None` when MediaPipe is unavailable or no face
+    is detected.
+    """
+    if not available() or not image_path.is_file():
+        return None
+    try:
+        import mediapipe as mp
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+            w_img, h_img = rgb.size
+            arr = np.array(rgb)
+        if w_img <= 0 or h_img <= 0:
+            return None
+        detector = _make_detector()
+        det = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=arr))
+        if not det.detections:
+            return None
+        best_pt: tuple[float, float] | None = None
+        best_rank = -1.0
+        for d in det.detections:
+            bbox = d.bounding_box
+            nw = bbox.width / w_img
+            nh = bbox.height / h_img
+            cx = (bbox.origin_x + bbox.width / 2) / w_img
+            cy = (bbox.origin_y + bbox.height / 2) / h_img
+            score = float(d.categories[0].score) if d.categories else 0.0
+            prom = face_prominence({"w": nw, "h": nh, "cx": cx, "cy": cy}) or 0.0
+            rank = score * (0.5 + prom)
+            if rank > best_rank:
+                best_rank = rank
+                fx = max(0.18, min(0.82, cx))
+                fy = max(0.22, min(0.82, cy - 0.05))
+                best_pt = (round(fx, 3), round(fy, 3))
+        return best_pt
+    except Exception:
+        return None

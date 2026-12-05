@@ -48,7 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
-CACHE_SCHEMA_VERSION = 6  # v6: fade_in_s opening breath + curved voice edges
+CACHE_SCHEMA_VERSION = 7  # v7: camera color/contrast harmony & 1:1 reframe
 
 
 def _max_bytes() -> int:
@@ -188,9 +188,9 @@ class PrerenderCache:
             "1" if (opts.keep_audio and opts.audio_interest_threshold > 0
                     and interest < opts.audio_interest_threshold) else "0"
         )
-        # Include reframe toggle + face boxes when 9:16 reframing can apply.
+        # Include reframe toggle + face boxes when 9:16 or 1:1 reframing can apply.
         reframe_sig = ""
-        if opts.enable_reframe and opts.aspect == "9:16" and entry.get("face_bboxes"):
+        if opts.enable_reframe and opts.aspect in ("9:16", "1:1") and entry.get("face_bboxes"):
             reframe_sig = json.dumps(entry["face_bboxes"], sort_keys=True)
 
         parts = [
@@ -223,9 +223,10 @@ class PrerenderCache:
             if opts.telemetry_hud else "",
             "ap" if ("audio_peak" in (entry.get("reasons") or [])) else "",
             "dp" if (entry.get("drop_punch") and not opts.is_preview and not entry.get("is_still")) else "",
-            # Color-consistency nudge — same span, different brightness
-            # correction must be a different cached clip.
+            # Color/contrast harmony nudges — same span with different eq differs.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",
+            f"{float(entry.get('contrast_mult') or 1.0):.3f}",
+            f"{float(entry.get('sat_mult') or 1.0):.3f}",
             # Opening breath / outro fade — same span with/without fades differs.
             f"{float(entry.get('fade_in_s') or 0.0):.3f}",
             f"{float(entry.get('fade_out_s') or 0.0):.3f}",

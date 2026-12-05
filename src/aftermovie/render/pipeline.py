@@ -23,6 +23,7 @@ from typing import Callable
 from aftermovie.config import DEFAULT_FPS, DEFAULT_RES, resolve_lut
 from aftermovie.ffmpeg_cmd import log, run, run_with_progress
 from aftermovie.render.audio_mix import (
+    build_jcut_preroll_graph,
     build_loudnorm_filter,
     filtergraph as audio_filtergraph,
     measure_loudnorm,
@@ -270,7 +271,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         ))
 
     reframe_filter = None
-    if (enable_reframe and aspect == "9:16"
+    if (enable_reframe and aspect in ("9:16", "1:1")
             and entry.get("face_bboxes")
             and entry.get("source_width") and entry.get("source_height")):
         reframe_filter = crop_x_expr_for_entry(
@@ -322,11 +323,20 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     tonemap_vf = hdr_tonemap_filter(src, enabled=enable_tonemap)
     if tonemap_vf:
         vfilter.append(tonemap_vf)
-    # Color-consistency nudge from the planner (catalog-median luma match).
-    # Before the LUT so the grade sits on already-normalized footage.
+    # Camera color/contrast harmony from the planner (catalog-median luma,
+    # contrast & saturation match). Runs before the LUT in a single `eq` node.
     luma_offset = float(entry.get("luma_offset") or 0.0)
+    contrast_mult = float(entry.get("contrast_mult") or 1.0)
+    sat_mult = float(entry.get("sat_mult") or 1.0)
+    eq_parts: list[str] = []
     if abs(luma_offset) >= 0.02:
-        vfilter.append(f"eq=brightness={luma_offset:.4f}")
+        eq_parts.append(f"brightness={luma_offset:.4f}")
+    if abs(contrast_mult - 1.0) >= 0.015:
+        eq_parts.append(f"contrast={contrast_mult:.3f}")
+    if abs(sat_mult - 1.0) >= 0.015:
+        eq_parts.append(f"saturation={sat_mult:.3f}")
+    if eq_parts:
+        vfilter.append("eq=" + ":".join(eq_parts))
     if lut:
         vfilter.append(f"lut3d='{_escape_filter_path(lut)}'")
     for pf in theme_polish_filters(theme, enabled=enable_polish, is_preview=is_preview):
@@ -654,7 +664,11 @@ def cmd_render(args: argparse.Namespace, *,
     transitions_active = has_non_cut(entries)
     keep_audio = needs_clip_audio(audio_mix)
     has_active_titles = any(isinstance(t, dict) and t.get("text") for t in titles)
-    use_filter_complex = transitions_active or has_active_titles
+    has_jcuts = keep_audio and any(
+        float(e.get("j_cut_s") or 0.0) >= 0.05 and float(e.get("start_s") or 0.0) >= 0.1
+        for e in entries[1:]
+    )
+    use_filter_complex = transitions_active or has_active_titles or has_jcuts
 
     # B1+B3: resolve the encoder profile once per render. In preview mode,
     # drop software x264 to ultrafast/crf26 so iteration renders finish in
@@ -849,6 +863,22 @@ def cmd_render(args: argparse.Namespace, *,
                     layout=t.get("layout", "center"),
                 )
                 title_pngs.append(png)
+            # Extract tiny audio J-cut pre-rolls (~0.25s before visual cut) for
+            # genuine human reaction/laughter entries so audio leads picture.
+            jcut_clips: list[tuple[Path, float, float]] = []
+            if keep_audio:
+                cursor_t = 0.0
+                for idx_j, ent in enumerate(render_entries):
+                    if idx_j > 0:
+                        jc_s = float(ent.get("j_cut_s") or 0.0)
+                        src_p = Path(ent["source"])
+                        src_start = float(ent.get("start_s") or 0.0)
+                        if (jc_s >= 0.05 and src_start >= jc_s
+                                and cursor_t >= jc_s and _source_has_audio(src_p)):
+                            wav_p = tmp / f"jcut_{idx_j:04d}.wav"
+                            if _extract_jcut_audio(src_p, src_start - jc_s, jc_s, wav_p):
+                                jcut_clips.append((wav_p, max(0.0, cursor_t - jc_s), jc_s))
+                    cursor_t += float(ent.get("out_duration_s") or durations[idx_j])
             _render_filter_complex(
                 clip_paths, durations, render_entries,
                 title_pngs=title_pngs,
@@ -858,6 +888,7 @@ def cmd_render(args: argparse.Namespace, *,
                 keep_audio=keep_audio,
                 encoder=encoder,
                 out=intermediate,
+                jcut_clips=jcut_clips,
                 progress_cb=progress_cb,
             )
         else:
@@ -940,6 +971,23 @@ def _render_concat(clip_paths: list[Path], out: Path, *, keep_audio: bool,
     _run_assemble_with_progress(cmd, progress_cb)
 
 
+def _extract_jcut_audio(src: Path, start_s: float, duration_s: float, out_wav: Path) -> bool:
+    """Extract a short stereo 48kHz audio pre-roll clip for a J-cut (audio leads picture)."""
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-ss", f"{max(0.0, start_s):.3f}",
+        "-t", f"{duration_s:.3f}",
+        "-i", str(src),
+        "-vn", "-ar", "48000", "-ac", "2",
+        str(out_wav),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=15)
+        return proc.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 100
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _render_filter_complex(clip_paths: list[Path], durations: list[float],
                            entries: list[dict],
                            *, title_pngs: list[Path], title_times: list[dict],
@@ -947,8 +995,9 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
                            target_fps: int, keep_audio: bool,
                            encoder: EncoderProfile,
                            out: Path,
+                           jcut_clips: list[tuple[Path, float, float]] | None = None,
                            progress_cb: ProgressCallback | None = None) -> None:
-    """Build a single ffmpeg call with xfade transitions and PNG-overlay titles."""
+    """Build a single ffmpeg call with xfade transitions, PNG titles, and J-cut audio."""
     inputs: list[str] = []
     # Prerendered clips are already in the encoder's pixfmt, so we don't add
     # `-hwaccel videotoolbox` here — the HW-decode win lives in _prerender_clip
@@ -957,6 +1006,10 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
         inputs += ["-i", str(p)]
     for p in title_pngs:
         inputs += ["-loop", "1", "-i", str(p)]
+    jcut_list = list(jcut_clips or [])
+    jcut_base_idx = len(clip_paths) + len(title_pngs)
+    for wav_p, _onset_s, _dur_s in jcut_list:
+        inputs += ["-i", str(wav_p)]
 
     n_clips = len(clip_paths)
     xfade_graph, video_label = build_xfade_graph(
@@ -981,13 +1034,14 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
         # hard-cut boundaries use `concat=n=2:v=0:a=1` (0s overlap) so mixed
         # cut/crossfade edits never drift 100ms per hard cut.
         soft_audio = has_non_cut(entries)
+        a_base_label = "a_base" if jcut_list else "a_out"
         if soft_audio and n_clips > 1:
             last = "0:a"
             for i in range(1, n_clips):
                 t = entries[i].get("transition_in") or {}
                 kind = t.get("kind") or "cut"
                 tdur = float(t.get("duration_s") or 0.0)
-                label = f"axf{i}" if i < n_clips - 1 else "a_out"
+                label = f"axf{i}" if i < n_clips - 1 else a_base_label
                 if kind != "cut" and tdur >= 0.05:
                     tdur = max(0.05, min(0.9, tdur))
                     parts.append(
@@ -1000,7 +1054,16 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
                 last = label
         else:
             a_concat = "".join(f"[{i}:a]" for i in range(n_clips))
-            parts.append(f"{a_concat}concat=n={n_clips}:v=0:a=1[a_out]")
+            parts.append(f"{a_concat}concat=n={n_clips}:v=0:a=1[{a_base_label}]")
+
+        if jcut_list:
+            jcut_inputs = [
+                (jcut_base_idx + k, onset_s, dur_s)
+                for k, (_p, onset_s, dur_s) in enumerate(jcut_list)
+            ]
+            jc_graph = build_jcut_preroll_graph(a_base_label, jcut_inputs, out_label="a_out")
+            if jc_graph:
+                parts.append(jc_graph)
 
     filter_complex = ";".join(parts) if parts else ""
 
@@ -1037,6 +1100,7 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
     clip_db = plan.get("clip_db")
     a_filter_base = audio_filtergraph(
         audio_mix, music_db, clip_db=clip_db, clean_audio=clean_audio,
+        spotlight_entries=plan.get("entries"),
     )
 
     # Probe intermediate duration so we can fade the final audio out at the tail.

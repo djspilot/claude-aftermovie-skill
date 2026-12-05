@@ -152,6 +152,14 @@ def _decide_soft(entries: list[dict[str, Any]],
     energy: list[float] = list(song_meta.get("energy_per_s") or [])
     downbeats: list[float] = list(song_meta.get("downbeats") or [])
     onset_peaks: list[float] = list(song_meta.get("onset_peaks") or [])
+    sections: list[dict[str, Any]] = list(song_meta.get("sections") or [])
+    section_dip_times: list[float] = []
+    for idx_s in range(1, len(sections)):
+        prev_k = sections[idx_s - 1].get("kind")
+        cur_k = sections[idx_s].get("kind")
+        # Dip-to-black on major structural breaths (entering outro, or leaving intro).
+        if cur_k == "outro" or (prev_k == "intro" and cur_k in ("verse", "drop")):
+            section_dip_times.append(float(sections[idx_s].get("start_s", -1.0)))
     beat_gap = _beat_gap_s(song_meta)
     scores = sorted(float(e.get("score", 0)) for e in entries)
     top_idx = max(0, int(0.85 * len(scores)) - 1)
@@ -164,6 +172,14 @@ def _decide_soft(entries: list[dict[str, Any]],
         beat_t = float(e.get("beat_time_s", 0.0))
         score = float(e.get("score", 0))
         reasons = set(e.get("reasons", []) or [])
+
+        # Structural section transition (intro->verse or drop->outro): dip-to-black.
+        if section_dip_times and any(abs(beat_t - st) < 0.6 for st in section_dip_times):
+            e["transition_in"] = {
+                "kind": "fadeblack",
+                "duration_s": _fit_tdur(1.1, beat_gap, e, prev_e),
+            }
+            continue
 
         # Hard cut if a strong onset hits within ±60ms of the beat — lines
         # the visual cut up with a snare/kick/vocal entrance. Tight window
@@ -282,7 +298,12 @@ def build_xfade_graph(n_inputs: int, durations: list[float],
     for i in range(1, len(seg_labels)):
         t = transitions[i - 1]
         tdur = t["duration_s"]
-        xtype = "fade" if t["kind"] == "crossfade" else t.get("direction", "wipeleft")
+        if t["kind"] == "crossfade":
+            xtype = "fade"
+        elif t["kind"] == "fadeblack":
+            xtype = "fadeblack"
+        else:
+            xtype = t.get("direction", "wipeleft")
         offset = max(0.0, cum - tdur)
         out_label = f"x{i}"
         parts.append(

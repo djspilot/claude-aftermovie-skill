@@ -6,6 +6,8 @@ PNGs via PIL and ask ffmpeg to overlay them — guaranteed portable.
 """
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,18 +50,87 @@ def _resolve_font_path(kind: str) -> str | None:
     return None
 
 
+def _clean_folder_title(name: str) -> str:
+    """Turn a folder name like `2026-07-12_Iceland_Trip` into `Iceland Trip`."""
+    s = re.sub(r"^\d{4}[-_]\d{2}[-_]\d{2}(?:[-_ ]*to[-_ ]*\d{4}[-_]\d{2}[-_]\d{2})?[-_ ]*", "", name)
+    s = re.sub(r"[_-]+", " ", s).strip()
+    if not s:
+        s = re.sub(r"[_-]+", " ", name).strip()
+    return s.title() if s.islower() else s
+
+
+def format_date_range_subtitle(timestamps: list[float]) -> str:
+    """Format a compact uppercase date span from POSIX capture timestamps."""
+    valid = sorted(ts for ts in timestamps if isinstance(ts, (int, float)) and ts > 946_684_800)
+    if not valid:
+        return ""
+    d0 = datetime.fromtimestamp(valid[0])
+    d1 = datetime.fromtimestamp(valid[-1])
+    if (d0.year, d0.month, d0.day) == (d1.year, d1.month, d1.day):
+        return d0.strftime("%b %d, %Y").upper().replace(" 0", " ")
+    if (d0.year, d0.month) == (d1.year, d1.month):
+        return f"{d0.strftime('%b').upper()} {d0.day}–{d1.day}, {d0.year}"
+    if d0.year == d1.year:
+        return f"{d0.strftime('%b').upper()} {d0.day} – {d1.strftime('%b').upper()} {d1.day}, {d0.year}"
+    return (
+        f"{d0.strftime('%b').upper()} {d0.day}, {d0.year} – "
+        f"{d1.strftime('%b').upper()} {d1.day}, {d1.year}"
+    )
+
+
+def auto_trip_titles(
+    catalog: dict[str, Any],
+    clips_root: Path | None = None,
+    *,
+    title_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Generate an automatic intro title card from folder name + EXIF capture dates."""
+    raw_name = (title_text or "").strip()
+    if not raw_name and clips_root is not None:
+        raw_name = _clean_folder_title(clips_root.name)
+    if not raw_name:
+        raw_name = "Aftermovie"
+    timestamps = [
+        float(c["captured_at"])
+        for c in (catalog.get("clips") or [])
+        if isinstance(c.get("captured_at"), (int, float))
+    ]
+    subtitle = format_date_range_subtitle(timestamps)
+    card: dict[str, Any] = {
+        "kind": "intro",
+        "text": raw_name,
+        "duration_s": 2.4,
+    }
+    if subtitle:
+        card["subtitle"] = subtitle
+    return [card]
+
+
 def render_title_png(text: str, theme: str, frame_w: int, frame_h: int,
-                     out_path: Path) -> Path:
-    """Render a transparent RGBA PNG with the title text centered."""
+                     out_path: Path, *, subtitle: str = "",
+                     layout: str = "center") -> Path:
+    """Render a transparent RGBA PNG with title (+ optional subtitle) & legible scrim."""
     typo = _THEME_TYPO.get(theme, _THEME_TYPO["cinematic"])
     display_text = text.upper() if typo.get("upper") else text
 
-    font_size = max(20, int(frame_h * typo["size_frac"]))
+    scale_mult = 0.65 if layout == "lower_third" else 1.0
+    font_size = max(20, int(frame_h * typo["size_frac"] * scale_mult))
     font_path = _resolve_font_path(typo["font_kind"])
     try:
         font = ImageFont.truetype(font_path, font_size) if font_path else ImageFont.load_default()
     except (OSError, ValueError):
         font = ImageFont.load_default()
+
+    sub_text = subtitle.strip().upper() if subtitle else ""
+    sub_size = max(14, int(font_size * 0.34))
+    sub_font_path = _resolve_font_path("sans")
+    try:
+        sub_font = (
+            ImageFont.truetype(sub_font_path, sub_size)
+            if sub_font_path else ImageFont.load_default()
+        )
+    except (OSError, ValueError):
+        sub_font = ImageFont.load_default()
 
     img = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -73,13 +144,57 @@ def render_title_png(text: str, theme: str, frame_w: int, frame_h: int,
         tw, th = draw.textsize(display_text, font=font)
         offset_x = offset_y = 0
 
-    x = (frame_w - tw) // 2 + offset_x
-    y = (frame_h - th) // 2 + offset_y
+    sub_w = sub_h = sub_ox = sub_oy = 0
+    if sub_text:
+        try:
+            sl, st, sr, sb = draw.textbbox((0, 0), sub_text, font=sub_font)
+            sub_w, sub_h = sr - sl, sb - st
+            sub_ox, sub_oy = -sl, -st
+        except AttributeError:
+            sub_w, sub_h = draw.textsize(sub_text, font=sub_font)
+
+    gap = max(10, int(font_size * 0.28)) if sub_text else 0
+    total_h = th + gap + sub_h
+
+    if layout == "lower_third":
+        margin_x = max(28, int(frame_w * 0.05))
+        margin_y = max(28, int(frame_h * 0.08))
+        bx = margin_x
+        by = frame_h - margin_y - total_h
+        # Soft dark pill scrim for readability over bright footage.
+        pad = max(14, font_size // 3)
+        draw.rounded_rectangle(
+            [bx - pad, by - pad // 2, bx + max(tw, sub_w) + pad, by + total_h + pad // 2],
+            radius=max(8, pad // 2),
+            fill=(0, 0, 0, 125),
+        )
+        x = bx + offset_x
+        y = by + offset_y
+    else:
+        # Subtle centered cinema band scrim when a subtitle is present.
+        if sub_text:
+            band_pad = max(24, int(font_size * 0.55))
+            cy0 = max(0, (frame_h - total_h) // 2 - band_pad)
+            cy1 = min(frame_h, (frame_h + total_h) // 2 + band_pad)
+            draw.rectangle([0, cy0, frame_w, cy1], fill=(0, 0, 0, 80))
+        x = (frame_w - tw) // 2 + offset_x
+        y = (frame_h - total_h) // 2 + offset_y
 
     shadow = typo.get("shadow")
     if shadow:
         draw.text((x + 3, y + 3), display_text, font=font, fill=shadow)
     draw.text((x, y), display_text, font=font, fill=typo["color"])
+
+    if sub_text:
+        sx = (
+            (frame_w - sub_w) // 2 + sub_ox
+            if layout != "lower_third"
+            else (x - offset_x) + sub_ox
+        )
+        sy = (y - offset_y) + th + gap + sub_oy
+        if shadow:
+            draw.text((sx + 2, sy + 2), sub_text, font=sub_font, fill=shadow)
+        draw.text((sx, sy), sub_text, font=sub_font, fill=(235, 240, 248, 225))
 
     img.save(out_path)
     return out_path
@@ -126,6 +241,8 @@ def resolve_title_times(titles: list[dict[str, Any]],
         out.append({
             "kind": kind,
             "text": t.get("text", ""),
+            "subtitle": t.get("subtitle", ""),
+            "layout": t.get("layout", "center"),
             "start_s": start,
             "duration_s": duration,
         })

@@ -48,7 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
-CACHE_SCHEMA_VERSION = 3  # v3: HDR->SDR tonemap option in prerender cache key
+CACHE_SCHEMA_VERSION = 4  # v4: portrait_bg, polish, theme, telemetry_hud in cache key
 
 
 def _max_bytes() -> int:
@@ -83,6 +83,12 @@ class PrerenderOpts:
     audio_interest_threshold: float
     enable_reframe: bool = True
     enable_tonemap: bool = True
+    portrait_bg: str = "blur"
+    theme: str | None = None
+    enable_polish: bool = True
+    is_preview: bool = False
+    telemetry_hud: bool = False
+    telemetry_unit: str = "kmh"
 
 
 # ---- PrerenderCache ---------------------------------------------------------
@@ -210,6 +216,12 @@ class PrerenderCache:
             "1" if opts.enable_reframe else "0",
             reframe_sig,
             "1" if opts.enable_tonemap else "0",
+            opts.portrait_bg,
+            opts.theme or "",
+            "1" if (opts.enable_polish and not opts.is_preview) else "0",
+            f"hud:{opts.telemetry_unit}:{entry.get('peak_speed_mps', '')}:{entry.get('peak_accl_mps2', '')}"
+            if opts.telemetry_hud else "",
+            "ap" if ("audio_peak" in (entry.get("reasons") or [])) else "",
             # Color-consistency nudge — same span, different brightness
             # correction must be a different cached clip.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",

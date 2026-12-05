@@ -48,7 +48,7 @@ __all__ = [
 
 _DEFAULT_MAX_GB = 10.0
 _STATS_FILENAME = "stats.json"
-CACHE_SCHEMA_VERSION = 4  # v4: portrait_bg, polish, theme, telemetry_hud in cache key
+CACHE_SCHEMA_VERSION = 5  # v5: drop_punch zoom punch in cache key
 
 
 def _max_bytes() -> int:
@@ -222,6 +222,7 @@ class PrerenderCache:
             f"hud:{opts.telemetry_unit}:{entry.get('peak_speed_mps', '')}:{entry.get('peak_accl_mps2', '')}"
             if opts.telemetry_hud else "",
             "ap" if ("audio_peak" in (entry.get("reasons") or [])) else "",
+            "dp" if (entry.get("drop_punch") and not opts.is_preview and not entry.get("is_still")) else "",
             # Color-consistency nudge — same span, different brightness
             # correction must be a different cached clip.
             f"{float(entry.get('luma_offset') or 0.0):.4f}",

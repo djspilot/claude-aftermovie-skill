@@ -22,8 +22,12 @@ from typing import Callable
 
 from aftermovie.config import DEFAULT_FPS, DEFAULT_RES, resolve_lut
 from aftermovie.ffmpeg_cmd import log, run, run_with_progress
-from aftermovie.render.audio_mix import filtergraph as audio_filtergraph
-from aftermovie.render.audio_mix import needs_clip_audio
+from aftermovie.render.audio_mix import (
+    build_loudnorm_filter,
+    filtergraph as audio_filtergraph,
+    measure_loudnorm,
+    needs_clip_audio,
+)
 from aftermovie.render.chip import detect_chip
 from aftermovie.render.encoder import (
     X264,
@@ -37,7 +41,11 @@ from aftermovie.render.encoder import (
 from aftermovie.render.filters import aspect_filter
 from aftermovie.render.hdr import hdr_tonemap_filter
 from aftermovie.render.parallel import choose_max_workers, parallel_prerender
-from aftermovie.render.polish import portrait_backdrop_filter, theme_polish_filters
+from aftermovie.render.polish import (
+    drop_punch_filter,
+    portrait_backdrop_filter,
+    theme_polish_filters,
+)
 from aftermovie.render.prerender_cache import PrerenderCache, PrerenderOpts
 from aftermovie.render.reframe import crop_x_expr_for_entry
 from aftermovie.render.stabilize import build_stabilize_filter
@@ -304,6 +312,10 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         )
     elif speed != 1.0:
         vfilter.append(f"setpts={1.0/speed:.4f}*(PTS-STARTPTS)")
+    # Subtle drop-hit micro zoom-punch (1.07x -> 1.0x ease-out over 0.28s) on
+    # major drop downbeats (punchy theme or explicit --drop-punch).
+    if entry.get("drop_punch") and not is_preview and not entry.get("is_still"):
+        vfilter.append(drop_punch_filter(target_w, target_h))
     # HDR → SDR tone-mapping (iPhone Dolby Vision, GoPro 10-bit HLG, PQ)
     # runs before brightness normalization and SDR LUT grading so highlights
     # map cleanly into Rec.709 instead of looking washed out. No-op on SDR.
@@ -830,6 +842,9 @@ def cmd_render(args: argparse.Namespace, *,
 
         _final_mux(intermediate, plan, output, audio_mix=audio_mix,
                    keep_audio=keep_audio, target_fps=target_fps,
+                   is_preview=is_preview,
+                   clean_audio=bool(plan.get("clean_audio", True)),
+                   two_pass_loudnorm=bool(plan.get("loudnorm_two_pass", True)),
                    progress_cb=progress_cb)
 
     log(f"Done → {output}")
@@ -989,11 +1004,16 @@ def _render_filter_complex(clip_paths: list[Path], durations: list[float],
 
 def _final_mux(intermediate: Path, plan: dict, output: Path,
                *, audio_mix: str, keep_audio: bool, target_fps: int = DEFAULT_FPS,
+               is_preview: bool = False,
+               clean_audio: bool = True,
+               two_pass_loudnorm: bool = True,
                progress_cb: ProgressCallback | None = None) -> None:
     song = plan["song"]
     music_db = plan.get("music_db", -8)
     clip_db = plan.get("clip_db")
-    a_filter = audio_filtergraph(audio_mix, music_db, clip_db=clip_db)
+    a_filter_base = audio_filtergraph(
+        audio_mix, music_db, clip_db=clip_db, clean_audio=clean_audio,
+    )
 
     # Probe intermediate duration so we can fade the final audio out at the tail.
     try:
@@ -1005,12 +1025,38 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
     except (FileNotFoundError, OSError, subprocess.CalledProcessError, ValueError):
         dur = 0.0
 
-    # Loudness-normalize the mix to -14 LUFS BEFORE the tail fade so dynamic
-    # loudnorm never pumps/fights the fade-out back up to full volume.
+    # Where in the song do the cuts actually live? The planner places the
+    # first cut at song_meta.intro_end_s (or drop/silence-trimmed start), so we
+    # seek the music there so output t=0 lines up with the synced song slice.
+    song_start_s = float(
+        plan.get("song_start_s",
+                 plan.get("song_meta", {}).get("intro_end_s", 0.0))
+    )
+
+    song_inputs: list[str] = []
+    if song_start_s > 0.05:
+        song_inputs += ["-ss", f"{song_start_s:.3f}"]
+    song_inputs += ["-i", song]
+
+    # 2-pass linear loudnorm (skipped in --preview or when explicitly disabled):
+    # measures integrated LUFS/TP/LRA in a fast audio-only pass so the final
+    # mix hits -14 LUFS linearly with zero dynamic pumping on quiet passages.
+    ln_stats: dict[str, str] | None = None
+    if two_pass_loudnorm and not is_preview and intermediate.is_file():
+        ln_stats = measure_loudnorm(
+            intermediate, song_inputs, a_filter_base, duration_s=dur,
+        )
+        if ln_stats:
+            log(f"  audio mastering: 2-pass linear loudnorm "
+                f"({ln_stats['input_i']} LUFS → -14 LUFS, TP {ln_stats['input_tp']} dB)")
+
+    # Loudness-normalize the mix to -14 LUFS BEFORE the tail fade so loudnorm
+    # never pumps/fights the fade-out back up to full volume.
     # loudnorm internally upsamples to 192kHz — aresample restores 48k.
+    ln_chain = build_loudnorm_filter(ln_stats)
     a_filter = (
-        a_filter.replace("[a_out]", "[a_norm]")
-        + ";[a_norm]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a_out]"
+        a_filter_base.replace("[a_out]", "[a_norm]")
+        + f";[a_norm]{ln_chain}[a_out]"
     )
 
     # Scale the fade to the output length: 1.5s tail for normal-length edits,
@@ -1022,19 +1068,6 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
             a_filter.replace("[a_out]", "[a_pre]")
             + f";[a_pre]afade=t=out:st={fade_start:.3f}:d={fade_out_d:.3f}[a_out]"
         )
-
-    # Where in the song do the cuts actually live? The planner places the
-    # first cut at song_meta.intro_end_s, so we seek the music there so
-    # output t=0 lines up with the part of the song that's synced to.
-    song_start_s = float(
-        plan.get("song_start_s",
-                 plan.get("song_meta", {}).get("intro_end_s", 0.0))
-    )
-
-    song_inputs: list[str] = []
-    if song_start_s > 0.05:
-        song_inputs += ["-ss", f"{song_start_s:.3f}"]
-    song_inputs += ["-i", song]
 
     cmd = [
         "ffmpeg", "-y", "-v", "warning", "-stats",

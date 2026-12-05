@@ -78,6 +78,11 @@ class AutoOpts:
     no_polish: bool = False  # disable theme vignette/grain finishing
     telemetry_hud: bool = False  # overlay speed/G-force HUD on action peaks
     telemetry_unit: str = "kmh"  # kmh | mph
+    no_clean_audio: bool = False  # disable outdoor wind-rumble cleanup on clip audio
+    no_loudnorm_two_pass: bool = False  # disable 2-pass linear loudnorm mastering
+    no_trim_silence: bool = False  # disable automatic silent-intro trimming
+    no_phrase_snap: bool = False  # disable downbeat phrase-snap on explicit max_length
+    drop_punch: bool | None = None  # None = auto (on for punchy), True/False = override
     preview: bool = False
     reveal: bool = True
     force_reanalyze: bool = False
@@ -239,6 +244,11 @@ def run_plan_only(
             no_polish=opts.no_polish,
             telemetry_hud=opts.telemetry_hud,
             telemetry_unit=opts.telemetry_unit,
+            no_clean_audio=opts.no_clean_audio,
+            no_loudnorm_two_pass=opts.no_loudnorm_two_pass,
+            no_trim_silence=opts.no_trim_silence,
+            no_phrase_snap=opts.no_phrase_snap,
+            drop_punch=opts.drop_punch,
             preview=opts.preview,
         )
         cmd_score(s)
@@ -337,6 +347,11 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
         no_polish=opts.no_polish,
         telemetry_hud=opts.telemetry_hud,
         telemetry_unit=opts.telemetry_unit,
+        no_clean_audio=opts.no_clean_audio,
+        no_loudnorm_two_pass=opts.no_loudnorm_two_pass,
+        no_trim_silence=opts.no_trim_silence,
+        no_phrase_snap=opts.no_phrase_snap,
+        drop_punch=opts.drop_punch,
         preview=opts.preview,
     )
     cmd_score(s)

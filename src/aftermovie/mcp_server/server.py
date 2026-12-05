@@ -40,8 +40,8 @@ from aftermovie.render.chip import detect_chip
 from aftermovie.render.pipeline import cmd_render
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.repos import PlanIdOpts, catalog_repo, plan_repo
-from aftermovie.score.scorer import _infer_clips_root, build_plan
-from aftermovie.score.song import analyze_song, choose_drop_start
+from aftermovie.score.scorer import _infer_clips_root, build_plan, mark_drop_punches
+from aftermovie.score.song import analyze_song, choose_song_start, snap_length_to_phrase
 
 # Match the CLI: load the env file into the process env on import so render-
 # time code paths that read os.environ.get(...) (e.g. AUDIO_INTEREST_THRESHOLD)
@@ -204,6 +204,11 @@ def propose_plan(
     polish: bool | None = None,
     telemetry_hud: bool | None = None,
     telemetry_unit: str | None = None,
+    clean_audio: bool | None = None,
+    loudnorm_two_pass: bool | None = None,
+    trim_silence: bool | None = None,
+    phrase_snap: bool | None = None,
+    drop_punch: bool | None = None,
     auto_titles: bool = False,
     title_text: str | None = None,
     preview: bool | None = None,
@@ -230,6 +235,11 @@ def propose_plan(
             "no_polish": (not polish) if polish is not None else None,
             "telemetry_hud": telemetry_hud,
             "telemetry_unit": telemetry_unit,
+            "no_clean_audio": (not clean_audio) if clean_audio is not None else None,
+            "no_loudnorm_two_pass": (not loudnorm_two_pass) if loudnorm_two_pass is not None else None,
+            "no_trim_silence": (not trim_silence) if trim_silence is not None else None,
+            "no_phrase_snap": (not phrase_snap) if phrase_snap is not None else None,
+            "drop_punch": drop_punch,
             "preview": preview,
         },
         theme=theme,
@@ -263,17 +273,26 @@ def propose_plan(
     if cfg.visual_dup_threshold is not None:
         build_kwargs["visual_dup_threshold"] = cfg.visual_dup_threshold
 
-    song_start_s = (
-        choose_drop_start(song, target)
-        if cfg.start_at_drop else float(song["intro_end_s"])
+    song_start_s = choose_song_start(
+        song,
+        start_at_drop=cfg.start_at_drop,
+        target_len=target,
+        trim_silence=not cfg.no_trim_silence,
     )
-    if cfg.start_at_drop:
+    if cfg.max_length is not None and not cfg.no_phrase_snap:
+        target = snap_length_to_phrase(song, target, song_start_s=song_start_s)
+    if cfg.start_at_drop or song_start_s > float(song["intro_end_s"]) + 0.05:
         build_kwargs["start_s"] = song_start_s
 
     entries = build_plan(catalog, song, target_len=target,
                          no_speed_ramp=cfg.no_speed_ramp, **build_kwargs)
     if cfg.transitions in ("auto", "soft"):
         decide_transitions(entries, song, mode=cfg.transitions)
+    drop_punch_enabled = (
+        ((cfg.theme or "").strip().lower() == "punchy")
+        if cfg.drop_punch is None else bool(cfg.drop_punch)
+    )
+    mark_drop_punches(entries, song, enabled=drop_punch_enabled)
 
     resolved_titles = list(titles or [])
     if auto_titles:
@@ -307,6 +326,9 @@ def propose_plan(
         "polish": not cfg.no_polish,
         "telemetry_hud": cfg.telemetry_hud,
         "telemetry_unit": cfg.telemetry_unit,
+        "clean_audio": not cfg.no_clean_audio,
+        "loudnorm_two_pass": not cfg.no_loudnorm_two_pass,
+        "drop_punch": drop_punch_enabled,
         "preview": cfg.preview,
         "song_start_s": float(song_start_s),
         "entries": entries,
@@ -544,6 +566,11 @@ def auto(
     no_polish: bool | None = None,
     telemetry_hud: bool | None = None,
     telemetry_unit: str | None = None,
+    no_clean_audio: bool | None = None,
+    no_loudnorm_two_pass: bool | None = None,
+    no_trim_silence: bool | None = None,
+    no_phrase_snap: bool | None = None,
+    drop_punch: bool | None = None,
     preview: bool | None = None,
     force_reanalyze: bool = False,
 ) -> dict[str, Any]:
@@ -584,6 +611,11 @@ def auto(
             "no_polish": no_polish,
             "telemetry_hud": telemetry_hud,
             "telemetry_unit": telemetry_unit,
+            "no_clean_audio": no_clean_audio,
+            "no_loudnorm_two_pass": no_loudnorm_two_pass,
+            "no_trim_silence": no_trim_silence,
+            "no_phrase_snap": no_phrase_snap,
+            "drop_punch": drop_punch,
             "preview": preview,
         },
         theme=theme,

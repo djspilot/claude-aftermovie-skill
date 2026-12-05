@@ -20,7 +20,7 @@ Pass `--theme <name>` to the CLI, pick one in `aftermovie select`, or set `AFTER
 
 ### `punchy`
 - **LUT**: `punchy.cube` — heavier contrast, punchier saturation, deeper blacks
-- **Finishing polish**: subtle tight vignette (`vignette=PI/7`)
+- **Finishing polish**: subtle tight vignette (`vignette=PI/7`) + drop-hit micro zoom-punch (`1.07× → 1.0×` ease-out on drop downbeats, `--no-drop-punch` to disable)
 - **Music**: `-6.0 dB` (hotter music driving the edit)
 - **Pace**: `fast`
 - **Transitions**: `auto` (crossfades + whip wipes on peak cuts)

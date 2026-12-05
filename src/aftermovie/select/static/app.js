@@ -64,6 +64,8 @@
     polish: $("#polish"),
     telemetryHud: $("#telemetry-hud"),
     autoTitles: $("#auto-titles"),
+    cleanAudio: $("#clean-audio"),
+    dropPunch: $("#drop-punch"),
     selectAll: $("#select-all"),
     deselectAll: $("#deselect-all"),
     shortcutsBtn: $("#shortcuts-btn"),
@@ -379,6 +381,8 @@
       no_polish: (els.polish && !els.polish.checked) || null,
       telemetry_hud: (els.telemetryHud && els.telemetryHud.checked) || null,
       titles: (els.autoTitles && els.autoTitles.checked) ? "auto" : null,
+      no_clean_audio: (els.cleanAudio && !els.cleanAudio.checked) || null,
+      drop_punch: (els.dropPunch && els.dropPunch.checked) ? true : null,
     });
     if (isPreview) Object.assign(body, { preview: true });
     return body;
@@ -556,6 +560,8 @@
     if (body.no_polish) bits.push("no_polish");
     if (body.telemetry_hud) bits.push("telemetry_hud");
     if (body.titles === "auto") bits.push("titles=auto");
+    if (body.no_clean_audio) bits.push("no_clean_audio");
+    if (body.drop_punch) bits.push("drop_punch");
     if (body.no_speed_ramp) bits.push("no_speed_ramp");
     if (body.no_reframe) bits.push("no_reframe");
     if (body.preview) bits.push("preview");

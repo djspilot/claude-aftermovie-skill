@@ -47,6 +47,8 @@ def _cli_overrides_from(args: argparse.Namespace) -> dict[str, object]:
         "burst_window_s", "visual_dup_threshold", "stabilize",
         "strict_chronological", "no_tonemap", "start_at_drop",
         "portrait_bg", "no_polish", "telemetry_hud", "telemetry_unit",
+        "no_clean_audio", "no_loudnorm_two_pass", "no_trim_silence",
+        "no_phrase_snap", "drop_punch",
     )
     out: dict[str, object] = {}
     for k in keys:
@@ -195,6 +197,29 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--telemetry-unit", dest="telemetry_unit", default=None,
                    choices=["kmh", "mph"],
                    help="Speed unit for --telemetry-hud (kmh or mph). Env: AFTERMOVIE_TELEMETRY_UNIT.")
+    p.add_argument("--no-clean-audio", dest="no_clean_audio",
+                   action="store_const", const=True, default=None,
+                   help="Disable outdoor wind-rumble high-pass cleanup on clip audio. "
+                        "Env: AFTERMOVIE_NO_CLEAN_AUDIO.")
+    p.add_argument("--no-loudnorm-two-pass", dest="no_loudnorm_two_pass",
+                   action="store_const", const=True, default=None,
+                   help="Use fast single-pass loudnorm instead of 2-pass linear -14 LUFS mastering. "
+                        "Env: AFTERMOVIE_NO_LOUDNORM_TWO_PASS.")
+    p.add_argument("--no-trim-silence", dest="no_trim_silence",
+                   action="store_const", const=True, default=None,
+                   help="Do not automatically skip dead leading silence at the head of songs. "
+                        "Env: AFTERMOVIE_NO_TRIM_SILENCE.")
+    p.add_argument("--no-phrase-snap", dest="no_phrase_snap",
+                   action="store_const", const=True, default=None,
+                   help="Do not snap explicit --max-length endings to the nearest musical downbeat. "
+                        "Env: AFTERMOVIE_NO_PHRASE_SNAP.")
+    p.add_argument("--drop-punch", dest="drop_punch",
+                   action="store_const", const=True, default=None,
+                   help="Enable subtle micro zoom-punch on major drop downbeats (on by default for punchy theme). "
+                        "Env: AFTERMOVIE_DROP_PUNCH.")
+    p.add_argument("--no-drop-punch", dest="drop_punch",
+                   action="store_const", const=False, default=None,
+                   help="Disable drop-hit micro zoom-punch even on the punchy theme.")
     p.add_argument("--no-tonemap", dest="no_tonemap",
                    action="store_const", const=True, default=None,
                    help="Disable automatic HDR → SDR tone-mapping on HLG/PQ/Dolby Vision clips. "
@@ -651,6 +676,11 @@ def cmd_show_config(args: argparse.Namespace) -> None:
         ("AFTERMOVIE_NO_POLISH",      cfg_env_only.no_polish),
         ("AFTERMOVIE_TELEMETRY_HUD",  cfg_env_only.telemetry_hud),
         ("AFTERMOVIE_TELEMETRY_UNIT", cfg_env_only.telemetry_unit),
+        ("AFTERMOVIE_NO_CLEAN_AUDIO", cfg_env_only.no_clean_audio),
+        ("AFTERMOVIE_NO_LOUDNORM_TWO_PASS", cfg_env_only.no_loudnorm_two_pass),
+        ("AFTERMOVIE_NO_TRIM_SILENCE", cfg_env_only.no_trim_silence),
+        ("AFTERMOVIE_NO_PHRASE_SNAP", cfg_env_only.no_phrase_snap),
+        ("AFTERMOVIE_DROP_PUNCH",     cfg_env_only.drop_punch if cfg_env_only.drop_punch is not None else "(auto)"),
         ("AFTERMOVIE_AUDIO_INTEREST_THRESHOLD", cfg_env_only.audio_interest_threshold),
         ("AFTERMOVIE_OUTPUT_DIR",     cfg_env_only.output_dir),
     ]

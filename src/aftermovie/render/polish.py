@@ -54,3 +54,28 @@ def theme_polish_filters(
     if name == "punchy":
         return ["vignette=PI/7"]
     return []
+
+
+def drop_punch_filter(
+    target_w: int,
+    target_h: int,
+    *,
+    strength: float = 0.07,
+    duration_s: float = 0.28,
+) -> str:
+    """Return a fast quadratic ease-out micro zoom-punch ffmpeg filter (`1+strength` → `1.0`).
+
+    Applied on high-energy drop downbeat hits (enabled by default on `punchy`
+    theme, skipped on static stills and `--preview` renders). Resets PTS to 0
+    first so `t=0` aligns with the exact start of the cut.
+    """
+    s = max(0.01, min(0.18, float(strength)))
+    d = max(0.08, min(0.8, float(duration_s)))
+    zoom_expr = f"(1+{s:.3f}*pow(max(0,1-t/{d:.3f}),2))"
+    return (
+        "setpts=PTS-STARTPTS,"
+        f"scale=w='max({target_w},trunc(iw*{zoom_expr}/2)*2)':"
+        f"h='max({target_h},trunc(ih*{zoom_expr}/2)*2)':eval=frame,"
+        f"crop={target_w}:{target_h}:(iw-{target_w})/2:(ih-{target_h})/2,"
+        "setsar=1"
+    )

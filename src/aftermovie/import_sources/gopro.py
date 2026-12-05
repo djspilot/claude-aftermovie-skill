@@ -22,6 +22,7 @@ library Adapter — so the downstream copy path is identical.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -105,17 +106,21 @@ def _from_exiftool(path: Path) -> float | None:
         entry = data[0]
         for key in ("DateTimeOriginal", "CreateDate"):
             raw = entry.get(key)
-            if not raw:
+            if not raw or not isinstance(raw, str):
                 continue
-            # exiftool format: 'YYYY:MM:DD HH:MM:SS' (sometimes with subsec).
-            # Strip any timezone suffix exiftool may emit.
-            for fmt in ("%Y:%m:%d %H:%M:%S", "%Y:%m:%d %H:%M:%S.%f"):
-                try:
-                    return datetime.strptime(raw.split("+")[0].split("-0")[0].strip(), fmt).timestamp()
-                except ValueError:
-                    continue
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-            json.JSONDecodeError, ValueError):
+            # exiftool format: 'YYYY:MM:DD HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]'.
+            # Convert date colons to ISO dashes so fromisoformat handles every
+            # timezone offset (including -10:00, -11:00, -12:00, Z) cleanly.
+            s = raw.strip()
+            iso = re.sub(r"^(\d{4}):(\d{2}):(\d{2}) ", r"\1-\2-\3T", s)
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            try:
+                return datetime.fromisoformat(iso).timestamp()
+            except ValueError:
+                continue
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
         return None
     return None
 
@@ -137,8 +142,8 @@ def _from_ffprobe(path: Path) -> float | None:
         if ct.endswith("Z"):
             ct = ct[:-1] + "+00:00"
         return datetime.fromisoformat(ct).timestamp()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-            json.JSONDecodeError, ValueError, KeyError):
+    except (FileNotFoundError, OSError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, KeyError):
         return None
 
 

@@ -46,15 +46,21 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
+# Lock guarding `_CACHE` and `_WARNED_MALFORMED` across concurrent HTTP threads.
+_LOCK = threading.RLock()
+
 # Module-level cache keyed by (resolved_folder, filename):
-#   value is (mtime_ns, parsed_dict). The parsed_dict is a deep-copyable
+#   value is (mtime_ns, size, parsed_dict). The parsed_dict is a deep-copyable
 #   snapshot of the on-disk JSON; we hand callers fresh copies on each
 #   `read()` so mutation can't leak back into the cache.
-_CACHE: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, str], tuple[int, int, dict[str, Any]]] = {}
 
 # Track which (folder, filename) pairs have already complained about
 # malformed JSON. "Log once" keeps the analyzer's stderr quiet when the
@@ -114,12 +120,14 @@ class SidecarStore:
             st = sidecar.stat()
         except OSError:
             # No file — drop any stale cache entry and return defaults.
-            _CACHE.pop(key, None)
+            with _LOCK:
+                _CACHE.pop(key, None)
             return copy.deepcopy(self._defaults)
 
-        cached = _CACHE.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns:
-            return copy.deepcopy(cached[1])
+        with _LOCK:
+            cached = _CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return copy.deepcopy(cached[2])
 
         try:
             raw = sidecar.read_text()
@@ -133,7 +141,8 @@ class SidecarStore:
                 self._warn_malformed_once(key)
             data = copy.deepcopy(self._defaults)
 
-        _CACHE[key] = (st.st_mtime_ns, data)
+        with _LOCK:
+            _CACHE[key] = (st.st_mtime_ns, st.st_size, data)
         return copy.deepcopy(data)
 
     # ---- write ------------------------------------------------------------
@@ -141,43 +150,50 @@ class SidecarStore:
     def write(self, payload: dict[str, Any]) -> Path:
         """Atomically write `payload` as JSON, bust the cache, return the path.
 
-        Uses write-to-`.tmp`-then-`os.replace` so a partial write never
-        replaces a good sidecar on disk. The folder is created if missing.
+        Uses a unique temp file in the same directory + `os.replace` so
+        concurrent HTTP writers never collide on a shared `.tmp` filename.
         """
-        # Resolve here so the cache key after the write matches future reads.
         folder = self._folder.resolve()
         folder.mkdir(parents=True, exist_ok=True)
         sidecar = folder / self._filename
 
-        tmp = sidecar.with_suffix(sidecar.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2))
-        tmp.replace(sidecar)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(folder), prefix=f".{self._filename}.", suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            tmp_path.replace(sidecar)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
-        # Invalidate both the pre-resolve and post-resolve cache keys; the
-        # next `read()` will repopulate from the new mtime.
-        _CACHE.pop((str(folder), self._filename), None)
-        _CACHE.pop(self._key(), None)
-        # A successful write means the file is well-formed again; reset the
-        # "we already complained" flag so a future corruption gets one line.
-        _WARNED_MALFORMED.discard((str(folder), self._filename))
-        _WARNED_MALFORMED.discard(self._key())
+        with _LOCK:
+            _CACHE.pop((str(folder), self._filename), None)
+            _CACHE.pop(self._key(), None)
+            _WARNED_MALFORMED.discard((str(folder), self._filename))
+            _WARNED_MALFORMED.discard(self._key())
         return sidecar
 
     # ---- cache control ----------------------------------------------------
 
     def clear_cache(self) -> None:
         """Drop this store's cache entry. Tests call this between runs."""
-        _CACHE.pop(self._key(), None)
-        # Also clear the unresolved-folder variant in case the folder didn't
-        # exist when the store was constructed.
-        _CACHE.pop((str(self._folder), self._filename), None)
+        with _LOCK:
+            _CACHE.pop(self._key(), None)
+            _CACHE.pop((str(self._folder), self._filename), None)
 
     # ---- helpers ----------------------------------------------------------
 
     def _warn_malformed_once(self, key: tuple[str, str]) -> None:
-        if key in _WARNED_MALFORMED:
-            return
-        _WARNED_MALFORMED.add(key)
+        with _LOCK:
+            if key in _WARNED_MALFORMED:
+                return
+            _WARNED_MALFORMED.add(key)
         try:
             print(
                 f"aftermovie: ignoring malformed sidecar {self.path()} "
@@ -186,12 +202,11 @@ class SidecarStore:
                 flush=True,
             )
         except OSError:
-            # Stderr can be closed under test capture; swallow rather than
-            # let a logging hiccup propagate into a caller's pipeline.
             pass
 
 
 def clear_all_caches() -> None:
     """Drop every store's cache entry. Module-wide reset for tests."""
-    _CACHE.clear()
-    _WARNED_MALFORMED.clear()
+    with _LOCK:
+        _CACHE.clear()
+        _WARNED_MALFORMED.clear()

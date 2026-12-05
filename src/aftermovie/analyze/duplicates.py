@@ -32,10 +32,12 @@ from aftermovie.optional_dep import optional_command, optional_import
 # One-shot warning state lives in the optional_dep registry so a missing dep
 # doesn't spam the log for every clip in the folder. First clip logs, the
 # rest are silent — same warn-once contract every analyzer shares.
-_PIL = optional_import(
-    "PIL",
+_PIL_IMAGE = optional_import(
+    "PIL.Image",
     warning="phash: Pillow unavailable — perceptual hashing disabled",
 )
+# Back-compat alias kept for tests that inspect `_PIL`.
+_PIL = _PIL_IMAGE
 _FFPROBE = optional_command(
     "ffprobe",
     warning="phash: ffprobe unavailable or failed — perceptual hashing disabled",
@@ -64,7 +66,7 @@ def _probe_duration(path: Path) -> float | None:
         return None
 
 
-def _extract_frame_png(path: Path, ts: float) -> Path | None:
+def _extract_frame_png(path: Path, ts: float, *, max_dim: int = 64) -> Path | None:
     """Grab a single PNG frame at `ts` seconds into a temp file.
 
     Caller is responsible for unlinking the returned path. Returns None if
@@ -76,7 +78,7 @@ def _extract_frame_png(path: Path, ts: float) -> Path | None:
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{max(0.0, ts):.3f}", "-i", str(path),
         "-frames:v", "1",
-        "-vf", "scale=64:64:force_original_aspect_ratio=decrease",
+        "-vf", f"scale={max_dim}:{max_dim}:force_original_aspect_ratio=decrease",
         str(out),
     ]
     try:
@@ -129,10 +131,17 @@ def compute_phash(path: Path) -> str | None:
     Any failure mode (missing PIL, missing ffmpeg, unreadable file, weird
     codec) returns None — never raises — so callers can keep going.
     """
-    pil = _PIL.require()
-    if pil is None:
+    Image = _PIL.require()
+    if Image is None:
         return None
-    Image = pil.Image
+    # Support tests that monkeypatch `_PIL` with a fake PIL top-level package
+    # exposing `.Image`, as well as real `PIL.Image` imported directly.
+    if hasattr(Image, "Image") and not hasattr(Image, "open"):
+        Image = Image.Image
+    try:
+        from PIL import ImageOps
+    except ImportError:
+        ImageOps = None
 
     suffix = path.suffix.lower()
     tmp_png: Path | None = None
@@ -149,6 +158,8 @@ def compute_phash(path: Path) -> str | None:
                     pass
             try:
                 with Image.open(path) as img:
+                    if ImageOps is not None:
+                        img = ImageOps.exif_transpose(img)
                     return _dhash_from_pil_image(img)
             except (OSError, ValueError):
                 return None

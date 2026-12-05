@@ -23,6 +23,7 @@ from aftermovie.analyze.faces import available as faces_available
 
 _DETECTOR = None
 _OVERRIDE_MARGIN = 1.30  # alt-rotation must beat EXIF result by 30%+
+_MIN_OVERRIDE_CONF = 0.55  # minimum confidence floor when EXIF base has 0 faces
 
 
 def _detector() -> Any:
@@ -69,17 +70,20 @@ def auto_orient(img: "Any", source_path: Path | None = None) -> "Any":
     """
     if not faces_available():
         return img
-    base_conf = _face_confidence(img)
+    # Downscale once before probing the 4 orientations so we don't rotate a
+    # 12-48 MP full-resolution image three times just to test orientation.
+    probe = img.copy()
+    probe.thumbnail((256, 256))
+    base_conf = _face_confidence(probe)
+    threshold = max(_MIN_OVERRIDE_CONF, base_conf * _OVERRIDE_MARGIN)
     best_angle = 0
-    best_conf = base_conf
+    best_conf = threshold
     for angle in (90, 180, 270):
-        rotated = img.rotate(-angle, expand=True)
+        rotated = probe.rotate(-angle, expand=True)
         conf = _face_confidence(rotated)
-        if conf > best_conf * _OVERRIDE_MARGIN:
+        if conf > best_conf:
             best_conf = conf
             best_angle = angle
     if best_angle == 0:
         return img
-    # Silent — the analyzer already logs lots; an extra line per still
-    # would be noisy. The dimension shift is visible in the output.
     return img.rotate(-best_angle, expand=True)

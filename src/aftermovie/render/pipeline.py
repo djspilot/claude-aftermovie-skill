@@ -342,6 +342,10 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     pad_dur = max(0.0, slot_dur - native_out_dur)
     if pad_dur > 0.05:
         vfilter.append(f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f}")
+    # Opening breath fade-in (planner stamps `fade_in_s` on the first entry).
+    fade_in_s = float(entry.get("fade_in_s") or 0.0)
+    if fade_in_s > 0.05 and slot_dur > fade_in_s * 1.5:
+        vfilter.append(f"fade=t=in:st=0:d={fade_in_s:.3f}")
     # Outro fade-to-black (planner stamps `fade_out_s` on the final entry).
     fade_out_s = float(entry.get("fade_out_s") or 0.0)
     if fade_out_s > 0.05 and slot_dur > fade_out_s:
@@ -357,7 +361,22 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     vf = ",".join(vfilter)
 
     final_dur = slot_dur
-    fade = min(0.04, final_dur / 4) if final_dur > 0 else 0.0
+    # Voice / reaction clips get warmer curved audio edges (120ms in / 180ms out)
+    # so human laughter and ambient speech glide naturally instead of sounding
+    # scissor-cut; silent/gated clips keep the crisp 40ms de-click ramp.
+    interest_val = float(entry.get("audio_interest", 1.0))
+    has_human_audio = (
+        interest_val >= 0.35 or "audio_peak" in (entry.get("reasons") or [])
+    )
+    if final_dur > 0:
+        if has_human_audio:
+            fade_in_a = min(0.12, final_dur / 4)
+            fade_out_a = min(0.18, final_dur / 4)
+        else:
+            fade_in_a = min(0.04, final_dur / 4)
+            fade_out_a = fade_in_a
+    else:
+        fade_in_a = fade_out_a = 0.0
 
     cmd = ["ffmpeg", "-y", "-v", "error"]
     audio_input_idx = None
@@ -409,9 +428,14 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         if pad_dur > 0.05:
             # Pad audio with silence so it matches the tpad'd video length.
             a_steps.append(f"apad=pad_dur={pad_dur:.3f}")
-        if fade > 0:
-            a_steps.append(f"afade=t=in:st=0:d={fade:.3f}")
-            a_steps.append(f"afade=t=out:st={max(0.0, final_dur - fade):.3f}:d={fade:.3f}")
+        if fade_in_a > 0:
+            curve = ":curve=qsin" if has_human_audio else ""
+            a_steps.append(f"afade=t=in:st=0:d={fade_in_a:.3f}{curve}")
+        if fade_out_a > 0:
+            curve = ":curve=qsin" if has_human_audio else ""
+            a_steps.append(
+                f"afade=t=out:st={max(0.0, final_dur - fade_out_a):.3f}:d={fade_out_a:.3f}{curve}"
+            )
         # Hard-cap audio length so apad doesn't run on indefinitely.
         a_steps.append(f"atrim=duration={final_dur:.3f}")
         a_steps.append("asetpts=N/SR/TB")
@@ -1059,6 +1083,14 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
         + f";[a_norm]{ln_chain}[a_out]"
     )
 
+    # When we sought into the song (drop-hook start or silence-trim), add a
+    # subtle 0.25s audio entrance ramp so the music never clicks/slams at t=0.
+    if song_start_s > 0.05 and dur > 0.6:
+        a_filter = (
+            a_filter.replace("[a_out]", "[a_in]")
+            + ";[a_in]afade=t=in:st=0:d=0.250:curve=qsin[a_out]"
+        )
+
     # Scale the fade to the output length: 1.5s tail for normal-length edits,
     # shorter when the output is very short. Always at least 200ms.
     fade_out_d = max(0.2, min(1.5, dur * 0.05))
@@ -1066,7 +1098,7 @@ def _final_mux(intermediate: Path, plan: dict, output: Path,
         fade_start = max(0.0, dur - fade_out_d)
         a_filter = (
             a_filter.replace("[a_out]", "[a_pre]")
-            + f";[a_pre]afade=t=out:st={fade_start:.3f}:d={fade_out_d:.3f}[a_out]"
+            + f";[a_pre]afade=t=out:st={fade_start:.3f}:d={fade_out_d:.3f}:curve=qsin[a_out]"
         )
 
     cmd = [

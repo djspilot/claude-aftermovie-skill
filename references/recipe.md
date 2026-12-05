@@ -18,13 +18,13 @@ Every candidate window is scored by summing named components recorded into `plan
 | --- | --- | --- |
 | `hilight_tag` | `+10.0` | A GoPro HiLight tag (`HMMT` atom) falls inside the candidate window. User-pressed tags beat purely algorithmic guesses. |
 | `accl_jump` | `+3.0` (high) / `+1.5` (moderate) | Peak GPMF accelerometer magnitude exceeds impact/jump thresholds (above ~15 m/s² or ~12 m/s² vs 9.8 m/s² gravity). |
-| `gps_speed` | `+2.0` | Window's GPS speed (`GPS5` or `GPS9`) reaches ≥80% of the clip's max speed (apex of a run or turn). |
+| `gps_speed` | `+2.0` | Window's GPS speed (GoPro `GPS5`/`GPS9` or sidecar DJI `.SRT` drone telemetry) reaches ≥80% of the clip's max speed (apex of a run, turn, or fast flyby). |
 | `user_favorite` | `+2.0` | Source clip is starred (`★`) in the folder's `.aftermovie-preferences.json` sidecar (from `aftermovie select`). |
 | `motion` | `mean × 1.5` | Per-second luma frame-difference energy (`signalstats YDIF`) — works on every camera (iPhone, drone, mirrorless, GoPro). |
-| `audio_peak` | `+1.5` | Window's audio loudness spikes above the clip's own 85th percentile and an absolute floor (cheers, laughs, impacts — not steady ambient noise). |
+| `audio_peak` | `+1.5` | Window's audio loudness spikes above the clip's own 85th percentile and an absolute floor (cheers, laughs, impacts — not steady ambient noise). Also receives a `+2.5 dB` render-time audio spotlight when mixed in `ducked` mode. |
 | `gyro_spin` | `+1.5` | Peak GPMF gyroscope rotation rate exceeds fast-spin/whip thresholds (tricks, rapid pans, action). |
 | `audio` | `mean × 1.0` | Normalized per-second audio RMS energy across the window. |
-| `face` | `+0.5` | At least one MediaPipe face detection falls inside the window. |
+| `face` | `+0.4` to `+1.4` | MediaPipe face detection inside the window, smoothly scaled by **face prominence** (70% bounding-box area + 30% frame centrality; close-up centered portraits earn `face_closeup`). |
 
 ### Quality penalties
 
@@ -64,9 +64,9 @@ The renderer uses the exact analytical time-warping integral for `setpts` so vid
 
 Both features are built in:
 
-- **Voice-aware ducking (`--audio-mix ducked`)** — keeps clip audio and sidechain-compresses the music track under clip loudness/voices (also supports `music_only` and `clip_only`).
-- **Smooth face-tracked reframing (`--aspect 9:16`)** — linearly interpolates horizontal crop coordinates across detected face bounding boxes so faces stay centered without abrupt 1-second jumps (disable with `--no-reframe`).
-- **Transitions & titles** — `cut`, `soft` (crossfades), or `auto` (crossfades + whip wipes on peaks, never whips on static stills), plus optional PIL-rendered intro/outro title cards.
+- **Voice-aware ducking (`--audio-mix ducked`)** — keeps clip audio, applies a `+2.5 dB` spotlight on `audio_peak` reaction moments, and sidechain-compresses the music track under clip loudness/voices (also supports `music_only` and `clip_only`).
+- **Blurred vertical backdrop (`--portrait-bg blur`) & face-tracked reframing (`--aspect 9:16`)** — vertical clips in landscape outputs fill the frame with a darkened Gaussian-blurred backdrop (or `--portrait-bg black` for pillarboxes), while 9:16 outputs smoothly interpolate horizontal crop coordinates across detected face bounding boxes (disable with `--no-reframe`).
+- **Transitions, polish & titles** — `cut`, `soft` (crossfades + section-boundary `fadeblack` dip-to-black into `outro` or out of `intro`), or `auto` (crossfades + whip wipes on peaks, never whips on static stills); subtle per-theme vignette/grain polish (`--no-polish` to disable, skipped in `--preview`); optional PIL-rendered intro/outro or `--titles auto` trip title cards (folder name + EXIF date range); and optional `--telemetry-hud` speed & G-force overlay on action peaks.
 
 ## Tuning weights or debugging a bad edit
 

@@ -833,6 +833,8 @@
       img.removeAttribute("src");
       img.alt = "no thumbnail";
     }
+    // Prevent native <img> dragging from hijacking .plan-tile drag-and-drop.
+    img.draggable = false;
 
     nameEl.textContent = baseName;
     nameEl.title = displayPath;
@@ -893,8 +895,13 @@
         e.dataTransfer.setData("text/plain", String(idx));
       }
     });
+    node.addEventListener("dragenter", (e) => {
+      if (draggedPlanIdx === idx) return;
+      e.preventDefault();
+      node.classList.add("is-drag-over");
+    });
     node.addEventListener("dragover", (e) => {
-      if (draggedPlanIdx == null || draggedPlanIdx === idx) return;
+      if (draggedPlanIdx === idx) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       node.classList.add("is-drag-over");

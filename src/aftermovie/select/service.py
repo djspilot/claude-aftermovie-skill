@@ -162,7 +162,7 @@ ALLOWED_RENDER_OVERRIDES = frozenset({
     "theme", "source_cap", "chronological", "preview", "no_stills",
     "still_duration", "titles", "title_text", "burst_window_s",
     "moments_per_source", "visual_dup_threshold", "strict_chronological",
-    "stabilize",
+    "stabilize", "no_tonemap", "start_at_drop",
 })
 
 # Audio file extensions the song picker accepts and `list_candidate_songs`
@@ -711,6 +711,7 @@ class SelectionService:
     ) -> None:
         self.clips_root = Path(clips_root).expanduser().resolve()
         self.song_default = song_default
+        self._active_plan: dict[str, Any] | None = None
         # Render-job tracking lives on the instance so two SelectionServices
         # in the same process don't share state.
         self._jobs: dict[str, RenderJob] = {}
@@ -876,7 +877,10 @@ class SelectionService:
         from aftermovie.repos import catalog_repo, plan_repo
 
         catalog_id = catalog_repo.id_for(self.clips_root)
-        return plan_repo.get_latest_for_catalog(catalog_id)
+        plan = plan_repo.get_latest_for_catalog(catalog_id)
+        if plan is not None:
+            self._active_plan = plan
+        return plan
 
     # ---- options menu ----
 
@@ -1055,6 +1059,7 @@ class SelectionService:
         opts.theme_resolved = True
         opts.reveal = False
         plan, cache_hit = run_plan_only(self.clips_root, song, opts)
+        self._active_plan = plan
         return {"plan": plan, "cache_hit": cache_hit}
 
     def edit_plan(self, ops: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1070,7 +1075,7 @@ class SelectionService:
         import copy
         from aftermovie.repos import catalog_repo, plan_repo
 
-        plan = self.latest_plan()
+        plan = self.latest_plan() or self._active_plan
         if plan is None:
             raise ValueError("No plan exists yet — generate a plan first.")
         entries = copy.deepcopy(plan.get("entries") or [])
@@ -1139,11 +1144,12 @@ class SelectionService:
         pid = tag.get("plan_id") or updated.get("plan_id") or f"edited-{uuid.uuid4().hex[:8]}"
         tag["plan_id"] = pid
         plan_repo.save_raw(pid, updated)
+        self._active_plan = updated
         return updated
 
     def start_render_plan(self, body: dict[str, Any]) -> RenderJob:
         """Render the latest (possibly edited) Plan directly without re-scoring."""
-        plan = self.latest_plan()
+        plan = self.latest_plan() or self._active_plan
         if plan is None or not plan.get("entries"):
             raise ValueError("No plan available to render — generate a plan first.")
         output: Path | None = None
@@ -1264,13 +1270,14 @@ class SelectionService:
         if cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text())
-                if isinstance(cached, dict) and "duration_s" in cached and "sections" in cached:
+                if (isinstance(cached, dict) and "duration_s" in cached
+                        and "sections" in cached and "drop_start_s" in cached):
                     return cached
             except (OSError, json.JSONDecodeError):
                 pass  # fall through to re-analyze
 
         # Lazy import — librosa is heavy and shouldn't load until first call.
-        from aftermovie.score.song import analyze_song
+        from aftermovie.score.song import analyze_song, choose_drop_start
 
         analysis = analyze_song(p)
         energy = analysis.get("energy_per_s") or []
@@ -1279,6 +1286,7 @@ class SelectionService:
             "duration_s": float(analysis.get("duration_s") or 0.0),
             "tempo_bpm": float(analysis.get("tempo_bpm") or 0.0),
             "intro_end_s": float(analysis.get("intro_end_s") or 0.0),
+            "drop_start_s": float(choose_drop_start(analysis)),
             "energy_curve_samples": samples,
             "sections": list(analysis.get("sections") or []),
         }

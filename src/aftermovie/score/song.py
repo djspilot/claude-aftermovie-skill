@@ -218,6 +218,78 @@ def detect_sections(
     return sections
 
 
+def choose_drop_start(song: dict[str, Any], target_len: float | None = None) -> float:
+    """Pick the best high-energy drop / build lead-in start time in `song`.
+
+    Used when `--start-at-drop` is enabled (great for short 30-45s Reels or
+    songs with slow intros):
+      1. Prefer a `build` leading directly into a `drop` (starting up to 4s
+         before the drop so the opener rides the build into the impact).
+      2. Fall back to the strongest `drop` section's start.
+      3. If no `drop` section was detected, pick the start of the highest-
+         energy sliding window in `energy_per_s`.
+    Always snaps to the nearest beat within ±1.5s and clamps so at least
+    `target_len` (when shorter than the song) remains available.
+    """
+    duration_s = float(song.get("duration_s") or 0.0)
+    intro_end = float(song.get("intro_end_s") or 0.0)
+    if duration_s <= 0:
+        return intro_end
+
+    wanted = float(target_len) if (target_len and target_len > 0) else duration_s
+    # Latest start time that still leaves room for the edit (or at least 60% of it).
+    max_start = max(0.0, duration_s - min(wanted, duration_s))
+    if max_start <= intro_end + 1.0:
+        return intro_end
+
+    sections = song.get("sections") or []
+    candidate: float | None = None
+    best_score = -1.0
+
+    for idx, sec in enumerate(sections):
+        if not isinstance(sec, dict) or sec.get("kind") != "drop":
+            continue
+        drop_start = float(sec.get("start_s", 0.0))
+        intensity = float(sec.get("intensity", 0.5))
+        # Prefer leading in up to 4s from an immediately preceding `build`.
+        start = drop_start
+        if idx > 0 and isinstance(sections[idx - 1], dict) and sections[idx - 1].get("kind") == "build":
+            build_start = float(sections[idx - 1].get("start_s", drop_start))
+            start = max(build_start, drop_start - 4.0)
+        if start <= max_start + 1.0 and intensity > best_score:
+            best_score = intensity
+            candidate = min(start, max_start)
+
+    if candidate is None:
+        energy = [float(e) for e in (song.get("energy_per_s") or [])]
+        if energy:
+            win = max(5, min(int(wanted), max(10, len(energy) // 2)))
+            limit = min(len(energy) - win, int(max_start))
+            if limit > int(intro_end):
+                best_sum = -1.0
+                best_i = int(intro_end)
+                cur = sum(energy[best_i : best_i + win])
+                best_sum = cur
+                for i in range(best_i + 1, limit + 1):
+                    cur += energy[i + win - 1] - energy[i - 1]
+                    if cur > best_sum:
+                        best_sum = cur
+                        best_i = i
+                candidate = float(best_i)
+
+    if candidate is None or candidate <= intro_end:
+        return intro_end
+
+    # Snap cleanly onto the nearest beat within ±1.5s so cuts stay locked.
+    beats = [float(b) for b in (song.get("beats") or []) if 0.0 <= float(b) <= max_start + 0.5]
+    if beats:
+        nearest = min(beats, key=lambda b: abs(b - candidate))
+        if abs(nearest - candidate) <= 1.5:
+            candidate = nearest
+
+    return round(max(intro_end, min(candidate, max_start)), 3)
+
+
 _SONG_CACHE_VERSION = 1
 
 

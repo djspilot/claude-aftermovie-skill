@@ -35,6 +35,7 @@ from aftermovie.render.encoder import (
     vfilter_output_guard,
 )
 from aftermovie.render.filters import aspect_filter
+from aftermovie.render.hdr import hdr_tonemap_filter
 from aftermovie.render.parallel import choose_max_workers, parallel_prerender
 from aftermovie.render.prerender_cache import PrerenderCache, PrerenderOpts
 from aftermovie.render.reframe import crop_x_expr_for_entry
@@ -157,6 +158,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
                     lut: Path | None, keep_audio: bool,
                     encoder: EncoderProfile,
                     enable_reframe: bool = True,
+                    enable_tonemap: bool = True,
                     progress_cb: ProgressCallback | None = None,
                     stage_index: int = 0,
                     stage_total: int = 0,
@@ -179,6 +181,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
             keep_audio=keep_audio,
             audio_interest_threshold=_audio_interest_threshold(),
             enable_reframe=enable_reframe,
+            enable_tonemap=enable_tonemap,
         )
         cache_key = cache.key_for(entry, opts)
         cached = cache.get(cache_key)
@@ -287,6 +290,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
         )
     elif speed != 1.0:
         vfilter.append(f"setpts={1.0/speed:.4f}*(PTS-STARTPTS)")
+    # HDR → SDR tone-mapping (iPhone Dolby Vision, GoPro 10-bit HLG, PQ)
+    # runs before brightness normalization and SDR LUT grading so highlights
+    # map cleanly into Rec.709 instead of looking washed out. No-op on SDR.
+    tonemap_vf = hdr_tonemap_filter(src, enabled=enable_tonemap)
+    if tonemap_vf:
+        vfilter.append(tonemap_vf)
     # Color-consistency nudge from the planner (catalog-median luma match).
     # Before the LUT so the grade sits on already-normalized footage.
     luma_offset = float(entry.get("luma_offset") or 0.0)
@@ -377,6 +386,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     cmd += [
         *encoder.video_args,
         "-pix_fmt", encoder.pix_fmt,
+    ]
+    if tonemap_vf:
+        # Explicitly tag tone-mapped clips as Rec.709 SDR so ffmpeg never
+        # copies the input HDR `colr` atom (arib-std-b67/smpte2084) onto the output.
+        cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+    cmd += [
         "-t", f"{slot_dur:.3f}",
         str(out_clip),
     ]
@@ -444,6 +459,7 @@ def _prerender_worker(
     keep_audio: bool,
     encoder: EncoderProfile,
     enable_reframe: bool,
+    enable_tonemap: bool = True,
 ) -> bool:
     """Picklable Adapter that calls `_prerender_clip` from a worker process.
 
@@ -463,6 +479,7 @@ def _prerender_worker(
         lut=lut, keep_audio=keep_audio,
         encoder=encoder,
         enable_reframe=enable_reframe,
+        enable_tonemap=enable_tonemap,
         progress_cb=None,
         stage_index=stage_index,
         stage_total=stage_total,
@@ -525,6 +542,9 @@ def cmd_render(args: argparse.Namespace, *,
     theme = plan.get("theme", "cinematic")
     entries = plan["entries"]
     enable_reframe = bool(plan.get("reframe", True))
+    enable_tonemap = bool(plan.get("tonemap", True))
+    if getattr(args, "no_tonemap", False):
+        enable_tonemap = False
 
     transitions_active = has_non_cut(entries)
     keep_audio = needs_clip_audio(audio_mix)
@@ -593,6 +613,7 @@ def cmd_render(args: argparse.Namespace, *,
             lut=lut, encoder=encoder, keep_audio=keep_audio,
             audio_interest_threshold=_audio_interest_threshold(),
             enable_reframe=enable_reframe,
+            enable_tonemap=enable_tonemap,
         ) if cache is not None else None
 
         cache_hits: dict[int, Path] = {}
@@ -636,6 +657,7 @@ def cmd_render(args: argparse.Namespace, *,
             lut=lut, keep_audio=keep_audio,
             encoder=encoder,
             enable_reframe=enable_reframe,
+            enable_tonemap=enable_tonemap,
         )
 
         # Offset miss progress events by `hit_count` over `n_entries` so the

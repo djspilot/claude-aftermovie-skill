@@ -15,7 +15,7 @@ from aftermovie.ffmpeg_cmd import log
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.score import components as sc
 from aftermovie.score.components import ScoreComponent
-from aftermovie.score.song import analyze_song
+from aftermovie.score.song import analyze_song, choose_drop_start
 from aftermovie.types import Candidate
 
 DEFAULT_BURST_WINDOW_S = 3.0
@@ -564,7 +564,8 @@ def _snap_to_onsets(cut_points: list[float], onsets: list[float],
     return out
 
 
-def select_cut_points(song: dict[str, Any], target_len: float, pace: str) -> list[float]:
+def select_cut_points(song: dict[str, Any], target_len: float, pace: str,
+                      *, start_s: float | None = None) -> list[float]:
     """Pick beat times that anchor cuts, respecting `pace`.
 
     pace: "fast" (every beat) / "medium" (every 2nd beat) /
@@ -572,29 +573,38 @@ def select_cut_points(song: dict[str, Any], target_len: float, pace: str) -> lis
           "auto" (energy-aware — fast on loud sections, slow on quiet ones,
                   section-aware when `song["sections"]` is populated).
 
-    Returns the list of beat times in [intro_end_s, target_len), with
-    `target_len` appended as the terminating sentinel.
+    When `start_s` is provided (e.g. `--start-at-drop`), cuts are selected
+    across `[start_s, min(song_dur, start_s + target_len))`. Otherwise the
+    legacy `[intro_end_s, target_len)` window is preserved for back-compat.
     """
+    if start_s is not None:
+        win_start = float(start_s)
+        song_dur = float(song.get("duration_s") or (win_start + target_len))
+        win_end = min(song_dur, win_start + target_len)
+    else:
+        win_start = float(song["intro_end_s"])
+        win_end = target_len
+
     if pace == "auto":
         cut_points = _auto_cut_points(
-            song["beats"], song["intro_end_s"], target_len,
+            song["beats"], win_start, win_end,
             song.get("energy_per_s", []),
             sections=song.get("sections") or None,
         )
         if not cut_points:
             cut_points = [b for b in song["beats"]
-                          if song["intro_end_s"] <= b < target_len][::2]
+                          if win_start <= b < win_end][::2]
     else:
         factor = PACE_TO_FACTOR.get(pace, 2)
-        cut_points = [b for b in song["beats"] if b >= song["intro_end_s"]]
+        cut_points = [b for b in song["beats"] if b >= win_start]
         if not cut_points:
             cut_points = song["beats"]
         if factor > 1:
             cut_points = cut_points[::factor]
-        cut_points = [t for t in cut_points if t < target_len]
+        cut_points = [t for t in cut_points if t < win_end]
     cut_points = _snap_to_onsets(cut_points,
                                  sorted(song.get("onset_peaks") or []))
-    cut_points.append(target_len)
+    cut_points.append(win_end)
     return cut_points
 
 
@@ -1028,7 +1038,8 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
                stretch_stills: bool = True,
                preferences: dict[str, Any] | None = None,
                moments_per_source: int | None = None,
-               stabilize: bool = False) -> list[dict[str, Any]]:
+               stabilize: bool = False,
+               start_s: float | None = None) -> list[dict[str, Any]]:
     """Greedy-fill plan entries against the song's beat structure.
 
     Orchestrates three seams:
@@ -1079,7 +1090,7 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
     # via optional embeddings. No-op on catalogs without embeddings.
     if visual_dup_threshold > 0:
         candidates = _suppress_semantic_duplicates(candidates, by_source)
-    cut_points = select_cut_points(song, target_len, pace)
+    cut_points = select_cut_points(song, target_len, pace, start_s=start_s)
 
     # F3 moment-budget pass — replaces the C4 pool-level top-N subset trim.
     # The old subset mode sorted ALL candidates globally by score and kept
@@ -1433,6 +1444,14 @@ def cmd_score(args: argparse.Namespace) -> None:
     visual_dup_threshold = (
         int(raw_vdup) if raw_vdup is not None else _default_visual_dup_threshold()
     )
+    start_at_drop = bool(getattr(args, "start_at_drop", False))
+    song_start_s = (
+        choose_drop_start(song, target_len)
+        if start_at_drop else float(song["intro_end_s"])
+    )
+    if start_at_drop and song_start_s > float(song["intro_end_s"]) + 0.5:
+        log(f"  start-at-drop: seeking song to {song_start_s:.1f}s")
+
     entries = build_plan(
         catalog, song, target_len, args.no_speed_ramp,
         pace=getattr(args, "pace", "medium"),
@@ -1450,6 +1469,7 @@ def cmd_score(args: argparse.Namespace) -> None:
         preferences=preferences,
         moments_per_source=moments_per_source,
         stabilize=bool(getattr(args, "stabilize", False)),
+        start_s=song_start_s if start_at_drop else None,
     )
     tmode = getattr(args, "transitions", "cut")
     if tmode in ("auto", "soft"):
@@ -1515,7 +1535,8 @@ def cmd_score(args: argparse.Namespace) -> None:
         "song": str(Path(args.song).expanduser().resolve()),
         "song_meta": song,
         "target_length_s": target_len,
-        "song_start_s": float(song["intro_end_s"]),
+        "song_start_s": float(song_start_s),
+        "start_at_drop": start_at_drop,
         "aspect": args.aspect,
         "resolution": args.res,
         "fps": args.fps,
@@ -1526,6 +1547,7 @@ def cmd_score(args: argparse.Namespace) -> None:
         "transitions": getattr(args, "transitions", "cut"),
         "titles": titles,
         "reframe": not getattr(args, "no_reframe", False),
+        "tonemap": not getattr(args, "no_tonemap", False),
         "preview": bool(getattr(args, "preview", False)),
         "entries": entries,
     }

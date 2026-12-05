@@ -1222,3 +1222,37 @@ main {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* v0.4 UX polish: drag-and-drop plan tiles, clickable waveform, keyboard focus */
+.plan-tile[draggable="true"] {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+.plan-tile[draggable="true"]:active { cursor: grabbing; }
+.plan-tile.is-dragging { opacity: 0.45; }
+.plan-tile.is-drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(78, 161, 255, 0.35);
+  transform: translateY(-2px);
+}
+.song-sparkline {
+  cursor: pointer;
+  border-radius: 4px;
+}
+.song-sparkline:hover {
+  outline: 1px solid rgba(78, 161, 255, 0.45);
+}
+.song-sparkline:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cell.is-kbd-focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(78, 161, 255, 0.45);
+}
+.kbd-hint {
+  font-size: 11px;
+  padding: 4px 8px;
+}

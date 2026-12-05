@@ -17,7 +17,11 @@ from aftermovie.render.titles import auto_trip_titles
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.score import components as sc
 from aftermovie.score.components import ScoreComponent
-from aftermovie.score.song import analyze_song, choose_drop_start
+from aftermovie.score.song import (
+    analyze_song,
+    choose_song_start,
+    snap_length_to_phrase,
+)
 from aftermovie.types import Candidate
 
 DEFAULT_BURST_WINDOW_S = 3.0
@@ -1404,6 +1408,53 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
     return plan_entries
 
 
+def mark_drop_punches(
+    entries: list[dict[str, Any]],
+    song_meta: dict[str, Any],
+    *,
+    enabled: bool = False,
+    min_spacing_s: float = 3.5,
+) -> int:
+    """Stamp `drop_punch=True` on cuts landing on high-energy drop downbeats.
+
+    Skips index 0 and static stills, spaces punches at least `min_spacing_s`
+    apart so impacts feel deliberate, and returns the count of stamped entries.
+    """
+    if not enabled or len(entries) < 2:
+        return 0
+    sections = song_meta.get("sections") or []
+    drop_spans = [
+        (float(s.get("start_s", 0.0)), float(s.get("end_s", 0.0)))
+        for s in sections
+        if isinstance(s, dict) and s.get("kind") == "drop"
+    ]
+    if not drop_spans:
+        return 0
+    downbeats = [float(d) for d in (song_meta.get("downbeats") or [])]
+    onsets = [float(o) for o in (song_meta.get("onset_peaks") or [])]
+
+    marked = 0
+    last_punch_t = -999.0
+    for idx in range(1, len(entries)):
+        e = entries[idx]
+        if e.get("is_still"):
+            continue
+        bt = float(e.get("beat_time_s", 0.0))
+        if bt - last_punch_t < min_spacing_s:
+            continue
+        in_drop = any((s0 - 0.35) <= bt <= s1 for s0, s1 in drop_spans)
+        if not in_drop:
+            continue
+        is_drop_entry = any(abs(bt - s0) <= 0.45 for s0, _ in drop_spans)
+        on_downbeat = any(abs(bt - db) <= 0.25 for db in downbeats)
+        on_onset = any(abs(bt - op) <= 0.15 for op in onsets)
+        if is_drop_entry or on_downbeat or on_onset:
+            e["drop_punch"] = True
+            last_punch_t = bt
+            marked += 1
+    return marked
+
+
 def _infer_clips_root(catalog: dict[str, Any]) -> Path | None:
     """Best-effort guess at the clips folder a catalog was built from.
 
@@ -1474,12 +1525,34 @@ def cmd_score(args: argparse.Namespace) -> None:
         int(raw_vdup) if raw_vdup is not None else _default_visual_dup_threshold()
     )
     start_at_drop = bool(getattr(args, "start_at_drop", False))
-    song_start_s = (
-        choose_drop_start(song, target_len)
-        if start_at_drop else float(song["intro_end_s"])
+    trim_silence = not bool(getattr(args, "no_trim_silence", False))
+    song_start_s = choose_song_start(
+        song,
+        start_at_drop=start_at_drop,
+        target_len=target_len,
+        trim_silence=trim_silence,
     )
     if start_at_drop and song_start_s > float(song["intro_end_s"]) + 0.5:
         log(f"  start-at-drop: seeking song to {song_start_s:.1f}s")
+    elif (not start_at_drop and trim_silence
+          and float(song.get("leading_silence_s") or 0.0) >= 0.4
+          and song_start_s >= float(song.get("leading_silence_s") or 0.0) - 0.05):
+        log(f"  silence-trim: skipping {song_start_s:.1f}s leading silence")
+
+    # Phrase-aligned ending: when an explicit `--max-length` cuts mid-song,
+    # snap the end point onto the nearest downbeat within ±2s so the final cut
+    # and fade-out land cleanly on a musical bar boundary.
+    if args.max_length is not None and not bool(getattr(args, "no_phrase_snap", False)):
+        snapped_len = snap_length_to_phrase(song, target_len, song_start_s=song_start_s)
+        if abs(snapped_len - target_len) >= 0.15:
+            log(f"  phrase-snap: adjusted target length {target_len:.1f}s → {snapped_len:.1f}s (downbeat)")
+            target_len = snapped_len
+
+    explicit_start = (
+        song_start_s
+        if (start_at_drop or song_start_s > float(song["intro_end_s"]) + 0.05)
+        else None
+    )
 
     entries = build_plan(
         catalog, song, target_len, args.no_speed_ramp,
@@ -1498,11 +1571,23 @@ def cmd_score(args: argparse.Namespace) -> None:
         preferences=preferences,
         moments_per_source=moments_per_source,
         stabilize=bool(getattr(args, "stabilize", False)),
-        start_s=song_start_s if start_at_drop else None,
+        start_s=explicit_start,
     )
     tmode = getattr(args, "transitions", "cut")
     if tmode in ("auto", "soft"):
         decide_transitions(entries, song, mode=tmode)
+
+    # Drop-hit micro zoom-punch: on by default for `punchy` theme unless
+    # suppressed with `--no-drop-punch`, or opt-in on any theme with `--drop-punch`.
+    theme_name = (getattr(args, "theme", None) or "").strip().lower()
+    raw_drop_punch = getattr(args, "drop_punch", None)
+    if raw_drop_punch is None:
+        drop_punch_enabled = (theme_name == "punchy")
+    else:
+        drop_punch_enabled = bool(raw_drop_punch)
+    n_punched = mark_drop_punches(entries, song, enabled=drop_punch_enabled)
+    if n_punched:
+        log(f"  drop-punch: marked {n_punched} drop downbeat hit(s)")
     # Coverage: how many source files actually contributed an entry vs. how
     # many were available in the catalog. The "3 had no in-range moments"
     # tail surfaces sources that fell out at burst-suppress / visual-dup /
@@ -1587,6 +1672,9 @@ def cmd_score(args: argparse.Namespace) -> None:
         "polish": not getattr(args, "no_polish", False),
         "telemetry_hud": bool(getattr(args, "telemetry_hud", False)),
         "telemetry_unit": getattr(args, "telemetry_unit", "kmh") or "kmh",
+        "clean_audio": not getattr(args, "no_clean_audio", False),
+        "loudnorm_two_pass": not getattr(args, "no_loudnorm_two_pass", False),
+        "drop_punch": drop_punch_enabled,
         "preview": bool(getattr(args, "preview", False)),
         "entries": entries,
     }

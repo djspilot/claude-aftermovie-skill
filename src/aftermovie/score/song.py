@@ -290,7 +290,92 @@ def choose_drop_start(song: dict[str, Any], target_len: float | None = None) -> 
     return round(max(intro_end, min(candidate, max_start)), 3)
 
 
-_SONG_CACHE_VERSION = 1
+def detect_leading_silence_s(
+    rms: list[float] | Any,
+    rms_times: list[float] | Any,
+    duration_s: float,
+    *,
+    peak_ratio: float = 0.015,
+    breath_guard_s: float = 0.05,
+) -> float:
+    """Detect dead leading silence at the head of a song from its RMS envelope.
+
+    Returns seconds to trim before the first audible sound (minus a small
+    `breath_guard_s` so the first transient is never clipped), capped at 25% of
+    song duration / 10s so ambient tracks aren't skipped wholesale.
+    """
+    if len(rms) == 0 or len(rms_times) == 0 or duration_s <= 0:
+        return 0.0
+    peak = float(max(rms))
+    if peak <= 0.0:
+        return 0.0
+    threshold = peak * peak_ratio
+    first_t = 0.0
+    for val, t in zip(rms, rms_times):
+        if float(val) > threshold:
+            first_t = float(t)
+            break
+    else:
+        return 0.0
+    trimmed = max(0.0, first_t - breath_guard_s)
+    cap = min(10.0, duration_s * 0.25)
+    return round(min(trimmed, cap), 3)
+
+
+def choose_song_start(
+    song: dict[str, Any],
+    *,
+    start_at_drop: bool = False,
+    target_len: float | None = None,
+    trim_silence: bool = True,
+) -> float:
+    """Pick the playback start offset in `song`, combining drop-hook & silence trim."""
+    if start_at_drop:
+        return choose_drop_start(song, target_len)
+    intro_end = float(song.get("intro_end_s") or 0.0)
+    if not trim_silence:
+        return intro_end
+    leading = float(song.get("leading_silence_s") or 0.0)
+    return max(intro_end, leading)
+
+
+def snap_length_to_phrase(
+    song: dict[str, Any],
+    target_len: float,
+    *,
+    song_start_s: float = 0.0,
+    max_delta_s: float = 2.0,
+) -> float:
+    """Snap an explicit mid-song `target_len` to the nearest musical downbeat.
+
+    Prevents `--max-length 30` from cutting abruptly mid-bar: searches for a
+    downbeat (4-beat phrase boundary) within `±max_delta_s` of `song_start_s + target_len`
+    and adjusts the target length so the final cut & fade-out land right on the beat.
+    Returns `target_len` unchanged if already near the natural song end or no
+    downbeat sits within the window.
+    """
+    duration_s = float(song.get("duration_s") or 0.0)
+    if target_len <= 4.0 or duration_s <= 0.0:
+        return target_len
+    raw_end = song_start_s + target_len
+    # Don't snap if the edit already runs to the natural end of the song.
+    if raw_end >= duration_s - 1.5:
+        return target_len
+
+    anchors = [float(d) for d in (song.get("downbeats") or []) if song_start_s + 4.0 <= float(d) <= duration_s]
+    if not anchors:
+        anchors = [float(b) for b in (song.get("beats") or []) if song_start_s + 4.0 <= float(b) <= duration_s]
+    if not anchors:
+        return target_len
+
+    nearest = min(anchors, key=lambda t: abs(t - raw_end))
+    if abs(nearest - raw_end) > max_delta_s:
+        return target_len
+    snapped_len = round(nearest - song_start_s, 3)
+    return snapped_len if snapped_len >= 4.0 else target_len
+
+
+_SONG_CACHE_VERSION = 2
 
 
 def _song_cache_path(song_path: Path) -> Path | None:
@@ -387,6 +472,7 @@ def analyze_song(song_path: Path, *, use_cache: bool = True) -> dict[str, Any]:
             energy_per_s = energy_per_s / emax
 
     energy_list = energy_per_s.tolist()
+    leading_silence_s = detect_leading_silence_s(rms, rms_times, duration)
     sections = [
         s.to_dict()
         for s in detect_sections(duration, tempo_val, beats, energy_list)
@@ -398,6 +484,7 @@ def analyze_song(song_path: Path, *, use_cache: bool = True) -> dict[str, Any]:
         "beats": beats,
         "downbeats": downbeats,
         "intro_end_s": intro_end,
+        "leading_silence_s": leading_silence_s,
         "energy_per_s": energy_list,
         "onset_peaks": onset_peaks,
         "sections": sections,

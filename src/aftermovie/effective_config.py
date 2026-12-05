@@ -61,6 +61,8 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "stabilize": False,
     "strict_chronological": False,
     "preview": False,
+    "no_tonemap": False,
+    "start_at_drop": False,
 }
 
 
@@ -119,6 +121,8 @@ ENV_KEYS: dict[str, tuple[str, Any]] = {
     "stabilize":                ("AFTERMOVIE_STABILIZE", _parse_bool),
     "strict_chronological":     ("AFTERMOVIE_STRICT_CHRONOLOGICAL", _parse_bool),
     "preview":                  ("AFTERMOVIE_PREVIEW", _parse_bool),
+    "no_tonemap":               ("AFTERMOVIE_NO_TONEMAP", _parse_bool),
+    "start_at_drop":            ("AFTERMOVIE_START_AT_DROP", _parse_bool),
 }
 
 
@@ -150,6 +154,8 @@ class EffectiveConfig:
     stabilize: bool = False
     strict_chronological: bool = False
     preview: bool = False
+    no_tonemap: bool = False
+    start_at_drop: bool = False
 
 
 def _read_env_file(path: Path | None) -> dict[str, str]:

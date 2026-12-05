@@ -72,6 +72,8 @@ class AutoOpts:
     burst_window_s: float = 3.0
     visual_dup_threshold: int | None = None  # dHash bits; 0 = off, None = scorer default (8)
     stabilize: bool = False  # deshake gyro-shaky clips at prerender
+    no_tonemap: bool = False  # disable automatic HDR->SDR tone-mapping
+    start_at_drop: bool = False  # jump straight to song build/drop hook
     preview: bool = False
     reveal: bool = True
     force_reanalyze: bool = False
@@ -226,6 +228,8 @@ def run_plan_only(
             visual_dup_threshold=opts.visual_dup_threshold,
             moments_per_source=opts.moments_per_source,
             stabilize=opts.stabilize,
+            no_tonemap=opts.no_tonemap,
+            start_at_drop=opts.start_at_drop,
             preview=opts.preview,
         )
         cmd_score(s)
@@ -317,6 +321,8 @@ def run_auto(clips: Path, song: Path, output: Path, opts: AutoOpts,
         visual_dup_threshold=opts.visual_dup_threshold,
         moments_per_source=opts.moments_per_source,
         stabilize=opts.stabilize,
+        no_tonemap=opts.no_tonemap,
+        start_at_drop=opts.start_at_drop,
         preview=opts.preview,
     )
     cmd_score(s)

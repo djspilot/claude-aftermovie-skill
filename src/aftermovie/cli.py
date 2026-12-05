@@ -172,6 +172,15 @@ def _add_score_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-reframe", dest="no_reframe",
                    action="store_const", const=True, default=None,
                    help="Disable face-aware reframing on 9:16 output.")
+    p.add_argument("--no-tonemap", dest="no_tonemap",
+                   action="store_const", const=True, default=None,
+                   help="Disable automatic HDR → SDR tone-mapping on HLG/PQ/Dolby Vision clips. "
+                        "Env: AFTERMOVIE_NO_TONEMAP.")
+    p.add_argument("--start-at-drop", dest="start_at_drop",
+                   action="store_const", const=True, default=None,
+                   help="Start the soundtrack at the song's strongest build/drop hook "
+                        "instead of the intro (great for short 30-45s Reels). "
+                        "Env: AFTERMOVIE_START_AT_DROP.")
     p.add_argument("--source-cap", dest="source_cap", type=int, default=None,
                    help="Max times a source file may appear in the plan. "
                         "1 = no duplicates (default). Env: AFTERMOVIE_SOURCE_CAP.")
@@ -234,6 +243,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("render", help="Execute a plan via ffmpeg.")
     pr.add_argument("--plan", required=True)
     pr.add_argument("--output", required=True)
+    pr.add_argument("--no-tonemap", dest="no_tonemap", action="store_true",
+                    default=False,
+                    help="Disable automatic HDR → SDR tone-mapping on HDR clips.")
     pr.set_defaults(func=cmd_render)
 
     # Alias for discoverability — `render-from-plan` reads more clearly in
@@ -245,6 +257,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prfp.add_argument("--plan", required=True)
     prfp.add_argument("--output", required=True)
+    prfp.add_argument("--no-tonemap", dest="no_tonemap", action="store_true",
+                      default=False,
+                      help="Disable automatic HDR → SDR tone-mapping on HDR clips.")
     prfp.set_defaults(func=cmd_render)
 
     pu = sub.add_parser("auto", help="One-shot: analyze → score → render.")
@@ -755,6 +770,16 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"  {label:24s} {'OK' if dep.available else 'not installed'}")
 
     print(f"  faces feature:           {'OK' if faces_available() else 'unavailable (mediapipe or model missing)'}")
+
+    from aftermovie.render.hdr import ffmpeg_tonemap_capabilities
+    has_zscale, has_tonemap = ffmpeg_tonemap_capabilities()
+    if has_zscale and has_tonemap:
+        hdr_status = "OK (zscale + tonemap)"
+    elif has_tonemap:
+        hdr_status = "partial (tonemap only, no zscale)"
+    else:
+        hdr_status = "unavailable (ffmpeg lacks zscale/tonemap)"
+    print(f"  HDR->SDR tonemap:        {hdr_status}")
 
     lut_d = lut_dir()
     luts = list(lut_d.glob("*.cube")) if lut_d.is_dir() else []

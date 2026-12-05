@@ -41,7 +41,7 @@ from aftermovie.render.pipeline import cmd_render
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.repos import PlanIdOpts, catalog_repo, plan_repo
 from aftermovie.score.scorer import _infer_clips_root, build_plan
-from aftermovie.score.song import analyze_song
+from aftermovie.score.song import analyze_song, choose_drop_start
 
 # Match the CLI: load the env file into the process env on import so render-
 # time code paths that read os.environ.get(...) (e.g. AUDIO_INTEREST_THRESHOLD)
@@ -198,6 +198,8 @@ def propose_plan(
     chronological: bool | None = None,
     strict_chronological: bool | None = None,
     stabilize: bool | None = None,
+    tonemap: bool | None = None,
+    start_at_drop: bool | None = None,
     preview: bool | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
@@ -216,6 +218,8 @@ def propose_plan(
             "chronological": chronological,
             "strict_chronological": strict_chronological,
             "stabilize": stabilize,
+            "no_tonemap": (not tonemap) if tonemap is not None else None,
+            "start_at_drop": start_at_drop,
             "preview": preview,
         },
         theme=theme,
@@ -249,6 +253,13 @@ def propose_plan(
     if cfg.visual_dup_threshold is not None:
         build_kwargs["visual_dup_threshold"] = cfg.visual_dup_threshold
 
+    song_start_s = (
+        choose_drop_start(song, target)
+        if cfg.start_at_drop else float(song["intro_end_s"])
+    )
+    if cfg.start_at_drop:
+        build_kwargs["start_s"] = song_start_s
+
     entries = build_plan(catalog, song, target_len=target,
                          no_speed_ramp=cfg.no_speed_ramp, **build_kwargs)
     if cfg.transitions in ("auto", "soft"):
@@ -275,8 +286,10 @@ def propose_plan(
         "transitions": cfg.transitions,
         "titles": titles or [],
         "reframe": not cfg.no_reframe,
+        "tonemap": not cfg.no_tonemap,
+        "start_at_drop": cfg.start_at_drop,
         "preview": cfg.preview,
-        "song_start_s": float(song["intro_end_s"]),
+        "song_start_s": float(song_start_s),
         "entries": entries,
     }
     # Use put() so `_aftermovie.catalog_id` + `plan_id` are stamped (GUI /api/plan finds it).
@@ -506,6 +519,8 @@ def auto(
     chronological: bool | None = None,
     strict_chronological: bool | None = None,
     stabilize: bool | None = None,
+    no_tonemap: bool | None = None,
+    start_at_drop: bool | None = None,
     preview: bool | None = None,
     force_reanalyze: bool = False,
 ) -> dict[str, Any]:
@@ -540,6 +555,8 @@ def auto(
             "chronological": chronological,
             "strict_chronological": strict_chronological,
             "stabilize": stabilize,
+            "no_tonemap": no_tonemap,
+            "start_at_drop": start_at_drop,
             "preview": preview,
         },
         theme=theme,

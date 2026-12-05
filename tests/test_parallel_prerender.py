@@ -26,13 +26,13 @@ from aftermovie.render.pipeline import ProgressEvent
 
 
 def _sleep_and_touch(entry: dict, out_clip: Path, idx: int, total: int) -> bool:
-    """Pretend to prerender by sleeping 100 ms and writing a 0-byte file.
+    """Pretend to prerender by sleeping 200 ms and writing a 0-byte file.
 
-    Wall-clock for N sequential calls is ~0.1 * N; for N in a pool with
-    `max_workers >= N` it collapses to ~0.1 s. That gap is what the
-    parallel-speedup test asserts on.
+    Wall-clock for N sequential calls is ~0.2 * N; for N in a pool with
+    `max_workers=4` it collapses to ~0.4 s + spawn overhead so macOS CI
+    runners stay comfortably under the 50% bar.
     """
-    time.sleep(0.1)
+    time.sleep(0.2)
     out_clip.write_bytes(b"")
     return True
 

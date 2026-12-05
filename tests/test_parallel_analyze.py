@@ -24,8 +24,8 @@ from aftermovie.render.chip import ChipInfo
 
 
 def _sleep_100ms(item: Path) -> dict:
-    """Pretend to analyze: sleep 100 ms, return a marker dict."""
-    time.sleep(0.1)
+    """Pretend to analyze: sleep 250 ms so macOS spawn overhead amortizes cleanly."""
+    time.sleep(0.25)
     return {"path": str(item)}
 
 

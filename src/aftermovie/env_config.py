@@ -111,6 +111,10 @@ AFTERMOVIE_NO_STILLS=false            # true = ignore photos, video only
 AFTERMOVIE_NO_REFRAME=false           # true = center-crop instead of face-track in 9:16
 AFTERMOVIE_NO_TONEMAP=false           # true = disable automatic HDR->SDR tone-mapping
 AFTERMOVIE_START_AT_DROP=false        # true = jump straight to the song's build/drop hook
+AFTERMOVIE_PORTRAIT_BG=blur           # blur | black (backdrop behind portrait videos in 16:9)
+AFTERMOVIE_NO_POLISH=false            # true = disable subtle per-theme vignette / film grain
+AFTERMOVIE_TELEMETRY_HUD=false        # true = overlay GoPro/DJI speed & G-force HUD on action peaks
+AFTERMOVIE_TELEMETRY_UNIT=kmh         # kmh | mph
 
 # ---- Selection ----
 AFTERMOVIE_SOURCE_CAP=1               # max times a source can appear; 1 = no duplicates

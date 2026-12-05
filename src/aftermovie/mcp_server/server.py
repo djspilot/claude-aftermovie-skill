@@ -200,6 +200,12 @@ def propose_plan(
     stabilize: bool | None = None,
     tonemap: bool | None = None,
     start_at_drop: bool | None = None,
+    portrait_bg: str | None = None,
+    polish: bool | None = None,
+    telemetry_hud: bool | None = None,
+    telemetry_unit: str | None = None,
+    auto_titles: bool = False,
+    title_text: str | None = None,
     preview: bool | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
@@ -220,6 +226,10 @@ def propose_plan(
             "stabilize": stabilize,
             "no_tonemap": (not tonemap) if tonemap is not None else None,
             "start_at_drop": start_at_drop,
+            "portrait_bg": portrait_bg,
+            "no_polish": (not polish) if polish is not None else None,
+            "telemetry_hud": telemetry_hud,
+            "telemetry_unit": telemetry_unit,
             "preview": preview,
         },
         theme=theme,
@@ -265,6 +275,11 @@ def propose_plan(
     if cfg.transitions in ("auto", "soft"):
         decide_transitions(entries, song, mode=cfg.transitions)
 
+    resolved_titles = list(titles or [])
+    if auto_titles:
+        from aftermovie.render.titles import auto_trip_titles
+        resolved_titles = auto_trip_titles(catalog, clips_root, title_text=title_text) + resolved_titles
+
     id_opts = PlanIdOpts(cfg.theme, target, cfg.aspect, seed=seed)
     plan_id = plan_repo.id_for(catalog_id, song_resolved, cfg.theme, target,
                                cfg.aspect, seed)
@@ -284,10 +299,14 @@ def propose_plan(
         "audio_mix": cfg.audio_mix,
         "pace": cfg.pace,
         "transitions": cfg.transitions,
-        "titles": titles or [],
+        "titles": resolved_titles,
         "reframe": not cfg.no_reframe,
         "tonemap": not cfg.no_tonemap,
         "start_at_drop": cfg.start_at_drop,
+        "portrait_bg": cfg.portrait_bg,
+        "polish": not cfg.no_polish,
+        "telemetry_hud": cfg.telemetry_hud,
+        "telemetry_unit": cfg.telemetry_unit,
         "preview": cfg.preview,
         "song_start_s": float(song_start_s),
         "entries": entries,
@@ -521,6 +540,10 @@ def auto(
     stabilize: bool | None = None,
     no_tonemap: bool | None = None,
     start_at_drop: bool | None = None,
+    portrait_bg: str | None = None,
+    no_polish: bool | None = None,
+    telemetry_hud: bool | None = None,
+    telemetry_unit: str | None = None,
     preview: bool | None = None,
     force_reanalyze: bool = False,
 ) -> dict[str, Any]:
@@ -557,6 +580,10 @@ def auto(
             "stabilize": stabilize,
             "no_tonemap": no_tonemap,
             "start_at_drop": start_at_drop,
+            "portrait_bg": portrait_bg,
+            "no_polish": no_polish,
+            "telemetry_hud": telemetry_hud,
+            "telemetry_unit": telemetry_unit,
             "preview": preview,
         },
         theme=theme,

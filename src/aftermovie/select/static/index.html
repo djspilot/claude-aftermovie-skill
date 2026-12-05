@@ -142,6 +142,29 @@
           <input id="start-at-drop" type="checkbox">
           <span>Start at drop</span>
         </label>
+        <label class="ctrl"
+               title="Backdrop behind vertical clips inside a landscape (16:9) frame.">
+          <span>Portrait bg</span>
+          <select id="portrait-bg">
+            <option value="blur" selected>Blur</option>
+            <option value="black">Black bars</option>
+          </select>
+        </label>
+        <label class="check"
+               title="Apply subtle per-theme finishing (cinematic vignette, nostalgic film grain). Automatically skipped in fast previews.">
+          <input id="polish" type="checkbox" checked>
+          <span>Theme polish</span>
+        </label>
+        <label class="check"
+               title="Overlay a minimal GoPro/DJI speed & G-force HUD pill on high-action peaks.">
+          <input id="telemetry-hud" type="checkbox">
+          <span>Telemetry HUD</span>
+        </label>
+        <label class="check"
+               title="Auto-generate an opening title card from the folder name and EXIF capture date range.">
+          <input id="auto-titles" type="checkbox">
+          <span>Auto title card</span>
+        </label>
       </div>
     </details>
   </header>

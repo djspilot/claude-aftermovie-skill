@@ -60,6 +60,10 @@
     stabilize: $("#stabilize"),
     tonemap: $("#tonemap"),
     startAtDrop: $("#start-at-drop"),
+    portraitBg: $("#portrait-bg"),
+    polish: $("#polish"),
+    telemetryHud: $("#telemetry-hud"),
+    autoTitles: $("#auto-titles"),
     selectAll: $("#select-all"),
     deselectAll: $("#deselect-all"),
     shortcutsBtn: $("#shortcuts-btn"),
@@ -371,6 +375,10 @@
       stabilize: (els.stabilize && els.stabilize.checked) || null,
       no_tonemap: (els.tonemap && !els.tonemap.checked) || null,
       start_at_drop: (els.startAtDrop && els.startAtDrop.checked) || null,
+      portrait_bg: (els.portraitBg && els.portraitBg.value) || null,
+      no_polish: (els.polish && !els.polish.checked) || null,
+      telemetry_hud: (els.telemetryHud && els.telemetryHud.checked) || null,
+      titles: (els.autoTitles && els.autoTitles.checked) ? "auto" : null,
     });
     if (isPreview) Object.assign(body, { preview: true });
     return body;
@@ -544,6 +552,10 @@
     if (body.stabilize) bits.push("stabilize");
     if (body.no_tonemap) bits.push("no_tonemap");
     if (body.start_at_drop) bits.push("start_at_drop");
+    if (body.portrait_bg && body.portrait_bg !== "blur") bits.push(`portrait_bg=${body.portrait_bg}`);
+    if (body.no_polish) bits.push("no_polish");
+    if (body.telemetry_hud) bits.push("telemetry_hud");
+    if (body.titles === "auto") bits.push("titles=auto");
     if (body.no_speed_ramp) bits.push("no_speed_ramp");
     if (body.no_reframe) bits.push("no_reframe");
     if (body.preview) bits.push("preview");
@@ -1053,7 +1065,7 @@
       const sp = document.createElement("span");
       sp.textContent = "Transition in";
       const sel = document.createElement("select");
-      for (const optVal of ["cut", "crossfade", "whip"]) {
+      for (const optVal of ["cut", "crossfade", "whip", "fadeblack"]) {
         const o = document.createElement("option");
         o.value = optVal;
         o.textContent = optVal;

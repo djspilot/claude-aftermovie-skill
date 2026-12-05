@@ -386,6 +386,12 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     cmd += [
         *encoder.video_args,
         "-pix_fmt", encoder.pix_fmt,
+    ]
+    if tonemap_vf:
+        # Explicitly tag tone-mapped clips as Rec.709 SDR so ffmpeg never
+        # copies the input HDR `colr` atom (arib-std-b67/smpte2084) onto the output.
+        cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+    cmd += [
         "-t", f"{slot_dur:.3f}",
         str(out_clip),
     ]

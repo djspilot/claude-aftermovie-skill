@@ -1226,6 +1226,8 @@ main {
 /* v0.4 UX polish: drag-and-drop plan tiles, clickable waveform, keyboard focus */
 .plan-tile[draggable="true"] {
   cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
   transition: transform 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 .plan-tile[draggable="true"]:active { cursor: grabbing; }

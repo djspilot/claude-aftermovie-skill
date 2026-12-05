@@ -171,10 +171,14 @@ def build_tonemap_chain(
         return (
             f"zscale=t=linear:npl=100{tin},format=gbrpf32le,zscale=p=bt709,"
             f"tonemap=tonemap={alg}:desat=0,"
-            f"zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+            f"zscale=t=bt709:m=bt709:r=tv,format=yuv420p,"
+            f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
         )
     if has_tonemap:
-        return f"format=gbrpf32le,tonemap=tonemap={alg}:desat=0,format=yuv420p"
+        return (
+            f"format=gbrpf32le,tonemap=tonemap={alg}:desat=0,format=yuv420p,"
+            f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        )
     return None
 
 

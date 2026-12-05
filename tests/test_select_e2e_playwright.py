@@ -138,7 +138,23 @@ def test_select_gui_e2e_workflow(
                 names_before = page.locator("#plan-timeline .plan-name").all_text_contents()
                 assert names_before == ["clip_a.mp4", "clip_b.mp4", "clip_c.mp4"]
 
-                tiles.nth(0).drag_to(tiles.nth(2))
+                # Smooth multi-step drag so Chromium crosses the HTML5 DnD threshold cleanly.
+                tiles.nth(0).scroll_into_view_if_needed()
+                src_box = tiles.nth(0).bounding_box()
+                dst_box = tiles.nth(2).bounding_box()
+                assert src_box is not None and dst_box is not None
+                with page.expect_response(
+                    lambda r: "/api/plan/edit" in r.url and r.status == 200,
+                    timeout=5000,
+                ):
+                    page.mouse.move(src_box["x"] + src_box["width"] * 0.5, src_box["y"] + 24)
+                    page.mouse.down()
+                    page.mouse.move(
+                        dst_box["x"] + dst_box["width"] * 0.5,
+                        dst_box["y"] + 24,
+                        steps=12,
+                    )
+                    page.mouse.up()
                 page.wait_for_function(
                     "() => [...document.querySelectorAll('#plan-timeline .plan-name')]"
                     ".map(n => n.textContent).join(',') === 'clip_b.mp4,clip_c.mp4,clip_a.mp4'",

@@ -159,42 +159,57 @@ def _zoompan_filter(z_expr: str, x_expr: str, y_expr: str,
     )
 
 
+def _focus_xy_exprs(focus: tuple[float, float] | None) -> tuple[str, str]:
+    """Return zoompan `(x_expr, y_expr)` centered on `focus=(fx, fy)` or frame center."""
+    if focus is None:
+        return ("iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)")
+    fx = max(0.15, min(0.85, float(focus[0])))
+    fy = max(0.15, min(0.85, float(focus[1])))
+    return (
+        f"max(0,min(iw-iw/zoom,{fx:.3f}*iw-(iw/zoom/2)))",
+        f"max(0,min(ih-ih/zoom,{fy:.3f}*ih-(ih/zoom/2)))",
+    )
+
+
 def _build_still_filter(variant: str, seed: int, n: int, fps: int,
-                         w: int, h: int) -> FilterSpec:
+                         w: int, h: int, *,
+                         focus: tuple[float, float] | None = None) -> FilterSpec:
     """Compile the ffmpeg filter chain for the chosen variant.
 
     Returns a FilterSpec with `.chain`, `.fade_d`, `.out_label` attributes.
-    The chain doesn't include the surrounding `[in]…[out]` brackets — callers
-    splice it into a larger filter_complex graph (or use it as `-vf`).
+    When `focus=(fx, fy)` is provided (e.g. from face detection), zoompan
+    variants smoothly target the subject instead of blindly zooming into the
+    frame center.
     """
     out_label = f"still_{seed:08x}"
     fade_d = "0.20"
+    x_focus, y_focus = _focus_xy_exprs(focus)
 
     if variant == "live":
-        # Historical default: zoom from 1.00 → 1.05, centered.
+        # Historical default: zoom from 1.00 → 1.05, centered or face-focused.
         chain = _zoompan_filter(
             z_expr=f"1+0.05*on/{n}",
-            x_expr="iw/2-(iw/zoom/2)",
-            y_expr="ih/2-(ih/zoom/2)",
+            x_expr=x_focus,
+            y_expr=y_focus,
             n=n, fps=fps, w=w, h=h,
         )
     elif variant == "push":
         chain = _zoompan_filter(
             z_expr=f"1+0.10*on/{n}",
-            x_expr="iw/2-(iw/zoom/2)",
-            y_expr="ih/2-(ih/zoom/2)",
+            x_expr=x_focus,
+            y_expr=y_focus,
             n=n, fps=fps, w=w, h=h,
         )
     elif variant == "pull":
-        # Start zoomed in, end at 1.0.
+        # Start zoomed in on subject, pull out smoothly to 1.0.
         chain = _zoompan_filter(
             z_expr=f"1.10-0.10*on/{n}",
-            x_expr="iw/2-(iw/zoom/2)",
-            y_expr="ih/2-(ih/zoom/2)",
+            x_expr=x_focus,
+            y_expr=y_focus,
             n=n, fps=fps, w=w, h=h,
         )
     elif variant == "pan_h":
-        # Horizontal pan: choose direction from seed parity.
+        # Horizontal pan: choose direction from seed parity; keep subject vertical focus.
         if seed % 2 == 0:
             x_expr = f"(iw-iw/zoom)*on/{n}"   # left → right
         else:
@@ -202,7 +217,7 @@ def _build_still_filter(variant: str, seed: int, n: int, fps: int,
         chain = _zoompan_filter(
             z_expr="1.10",  # fixed slight zoom so there's room to pan
             x_expr=x_expr,
-            y_expr="ih/2-(ih/zoom/2)",
+            y_expr=y_focus,
             n=n, fps=fps, w=w, h=h,
         )
     elif variant == "shake":

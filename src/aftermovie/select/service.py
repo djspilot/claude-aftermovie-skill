@@ -711,6 +711,7 @@ class SelectionService:
     ) -> None:
         self.clips_root = Path(clips_root).expanduser().resolve()
         self.song_default = song_default
+        self._active_plan: dict[str, Any] | None = None
         # Render-job tracking lives on the instance so two SelectionServices
         # in the same process don't share state.
         self._jobs: dict[str, RenderJob] = {}
@@ -876,7 +877,10 @@ class SelectionService:
         from aftermovie.repos import catalog_repo, plan_repo
 
         catalog_id = catalog_repo.id_for(self.clips_root)
-        return plan_repo.get_latest_for_catalog(catalog_id)
+        plan = plan_repo.get_latest_for_catalog(catalog_id)
+        if plan is not None:
+            self._active_plan = plan
+        return plan
 
     # ---- options menu ----
 
@@ -1055,6 +1059,7 @@ class SelectionService:
         opts.theme_resolved = True
         opts.reveal = False
         plan, cache_hit = run_plan_only(self.clips_root, song, opts)
+        self._active_plan = plan
         return {"plan": plan, "cache_hit": cache_hit}
 
     def edit_plan(self, ops: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1070,7 +1075,7 @@ class SelectionService:
         import copy
         from aftermovie.repos import catalog_repo, plan_repo
 
-        plan = self.latest_plan()
+        plan = self.latest_plan() or self._active_plan
         if plan is None:
             raise ValueError("No plan exists yet — generate a plan first.")
         entries = copy.deepcopy(plan.get("entries") or [])
@@ -1139,11 +1144,12 @@ class SelectionService:
         pid = tag.get("plan_id") or updated.get("plan_id") or f"edited-{uuid.uuid4().hex[:8]}"
         tag["plan_id"] = pid
         plan_repo.save_raw(pid, updated)
+        self._active_plan = updated
         return updated
 
     def start_render_plan(self, body: dict[str, Any]) -> RenderJob:
         """Render the latest (possibly edited) Plan directly without re-scoring."""
-        plan = self.latest_plan()
+        plan = self.latest_plan() or self._active_plan
         if plan is None or not plan.get("entries"):
             raise ValueError("No plan available to render — generate a plan first.")
         output: Path | None = None

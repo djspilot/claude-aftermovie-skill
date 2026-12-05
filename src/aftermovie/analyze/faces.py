@@ -10,6 +10,7 @@ reframe pipeline then falls back to a centered crop.
 from __future__ import annotations
 
 import io
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,32 @@ def _make_detector():
         min_detection_confidence=0.5,
     )
     return vision.FaceDetector.create_from_options(opts)
+
+
+def face_prominence(bbox: dict[str, Any]) -> float | None:
+    """Compute a [0, 1] framing prominence score for a normalized face bbox.
+
+    Combines face area (70% weight; a ~25%x25% close-up saturates at 1.0)
+    with frame centrality (30% weight) so genuine close-up/centered human
+    reactions outrank tiny distant background faces.
+
+    Returns `None` for legacy/unnormalized boxes (w > 1 or h > 1) so callers
+    can fall back gracefully to the flat legacy face weight.
+    """
+    try:
+        w = float(bbox.get("w", 0.0))
+        h = float(bbox.get("h", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+        return None
+    area = w * h
+    area_score = min(1.0, area / 0.06)
+    cx = float(bbox.get("cx", float(bbox.get("x", 0.5)) + w / 2.0))
+    cy = float(bbox.get("cy", float(bbox.get("y", 0.5)) + h / 2.0))
+    dist = math.hypot(cx - 0.5, cy - 0.5)
+    center_score = max(0.0, 1.0 - dist / 0.6)
+    return round(0.7 * area_score + 0.3 * center_score, 4)
 
 
 def detect_per_second(path: Path, duration_s: float) -> list[dict[str, Any] | None]:
@@ -103,19 +130,29 @@ def detect_per_second(path: Path, duration_s: float) -> list[dict[str, Any] | No
         if not det.detections:
             results.append(None)
             continue
-        best = max(det.detections, key=lambda d: d.categories[0].score if d.categories else 0)
-        bbox = best.bounding_box
         w_img, h_img = img.size
-        cx = (bbox.origin_x + bbox.width / 2) / w_img
-        cy = (bbox.origin_y + bbox.height / 2) / h_img
-        results.append({
-            "x": bbox.origin_x / w_img,
-            "y": bbox.origin_y / h_img,
-            "w": bbox.width / w_img,
-            "h": bbox.height / h_img,
-            "score": float(best.categories[0].score) if best.categories else 0.0,
-            "cx": cx, "cy": cy,
-        })
+        candidates: list[dict[str, Any]] = []
+        for d in det.detections:
+            bbox = d.bounding_box
+            nw = bbox.width / w_img
+            nh = bbox.height / h_img
+            cx = (bbox.origin_x + bbox.width / 2) / w_img
+            cy = (bbox.origin_y + bbox.height / 2) / h_img
+            score = float(d.categories[0].score) if d.categories else 0.0
+            entry = {
+                "x": bbox.origin_x / w_img,
+                "y": bbox.origin_y / h_img,
+                "w": nw,
+                "h": nh,
+                "score": score,
+                "cx": cx,
+                "cy": cy,
+                "area": round(nw * nh, 5),
+            }
+            entry["prominence"] = face_prominence(entry) or 0.0
+            candidates.append(entry)
+        best_entry = max(candidates, key=lambda c: c["score"] * (0.5 + c["prominence"]))
+        results.append(best_entry)
 
     # Pad if we got fewer frames than expected seconds.
     while len(results) < n_sec:

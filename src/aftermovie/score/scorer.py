@@ -10,8 +10,10 @@ from typing import Any
 
 from aftermovie.analyze.duplicates import group_duplicates, signature_distance
 from aftermovie.analyze.embedding import cosine
+from aftermovie.analyze.faces import face_prominence
 from aftermovie.config import DEFAULT_TARGET_LEN_S, MIN_CLIP_S
 from aftermovie.ffmpeg_cmd import log
+from aftermovie.render.titles import auto_trip_titles
 from aftermovie.render.transitions import decide_transitions
 from aftermovie.score import components as sc
 from aftermovie.score.components import ScoreComponent
@@ -146,8 +148,22 @@ def score_window(
     faces = clip.get("face_bboxes") or []
     in_window = [f for f in faces[start:end] if f]
     if in_window:
-        _add(sc.FACE, 0.5)
-        reasons.append("face_present")
+        proms = [
+            float(f["prominence"]) if isinstance(f.get("prominence"), (int, float))
+            else face_prominence(f)
+            for f in in_window
+        ]
+        valid_proms = [p for p in proms if p is not None]
+        if valid_proms:
+            peak_prom = max(valid_proms)
+            # Smoothly reward close-up / well-framed faces (+0.4..+1.4) over
+            # distant background faces while preserving component registry keys.
+            face_pts = round(0.4 + peak_prom * 1.0, 3)
+            _add(sc.FACE, face_pts)
+            reasons.append("face_closeup" if peak_prom >= 0.65 else "face_present")
+        else:
+            _add(sc.FACE, 0.5)
+            reasons.append("face_present")
 
     # Quality penalties. Both lists are absent when cv2 wasn't installed at
     # analyze time — in that case we simply skip the penalty rather than
@@ -1291,6 +1307,19 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
         }
         if src_clip.get("origin_still"):
             entry_dict["origin_still"] = src_clip["origin_still"]
+        # Attach peak telemetry stats for optional --telemetry-hud overlays.
+        gps_win = (src_clip.get("gps_speed") or [])[start_i:end_i]
+        accl_win = (src_clip.get("accl_peaks") or [])[start_i:end_i]
+        if gps_win:
+            peak_spd = max(float(v) for v in gps_win)
+            if peak_spd > 0.5:
+                entry_dict["peak_speed_mps"] = round(peak_spd, 2)
+        if accl_win:
+            peak_acc = max(float(v) for v in accl_win)
+            if peak_acc > 10.5:
+                entry_dict["peak_accl_mps2"] = round(peak_acc, 2)
+        if src_clip.get("captured_at"):
+            entry_dict["captured_at"] = src_clip["captured_at"]
         plan_entries.append(entry_dict)
 
     # When the allocator emits fewer entries than beat slots (often because a
@@ -1526,7 +1555,12 @@ def cmd_score(args: argparse.Namespace) -> None:
     titles: list[dict] = []
     title_flag = getattr(args, "titles", None)
     if title_flag:
-        for kind in (k.strip() for k in title_flag.split(",")):
+        raw_kinds = [k.strip().lower() for k in title_flag.split(",") if k.strip()]
+        if "auto" in raw_kinds:
+            titles.extend(auto_trip_titles(
+                catalog, clips_root, title_text=getattr(args, "title_text", None),
+            ))
+        for kind in raw_kinds:
             if kind in ("intro", "outro"):
                 titles.append({"kind": kind, "text": getattr(args, "title_text", "") or "",
                                "duration_s": 2.0})
@@ -1541,6 +1575,7 @@ def cmd_score(args: argparse.Namespace) -> None:
         "resolution": args.res,
         "fps": args.fps,
         "lut": args.lut,
+        "theme": getattr(args, "theme", None),
         "music_db": args.music_db,
         "clip_db": args.clip_db,
         "audio_mix": getattr(args, "audio_mix", "music_only"),
@@ -1548,6 +1583,10 @@ def cmd_score(args: argparse.Namespace) -> None:
         "titles": titles,
         "reframe": not getattr(args, "no_reframe", False),
         "tonemap": not getattr(args, "no_tonemap", False),
+        "portrait_bg": getattr(args, "portrait_bg", "blur") or "blur",
+        "polish": not getattr(args, "no_polish", False),
+        "telemetry_hud": bool(getattr(args, "telemetry_hud", False)),
+        "telemetry_unit": getattr(args, "telemetry_unit", "kmh") or "kmh",
         "preview": bool(getattr(args, "preview", False)),
         "entries": entries,
     }

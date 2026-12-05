@@ -36,6 +36,7 @@ from aftermovie.analyze.stills import (
 from aftermovie.config import VIDEO_EXTS
 from aftermovie.ffmpeg_cmd import ffprobe_json, log
 from aftermovie.render.chip import detect_chip
+from aftermovie.telemetry.dji_srt import find_dji_srt, parse_dji_srt
 from aftermovie.telemetry.gpmf import extract_gpmf_track, parse_gpmf_motion
 from aftermovie.telemetry.hilight import read_hilight_tags
 from aftermovie.types import ClipInfo
@@ -124,8 +125,17 @@ def analyze_clip(path: Path, origin_still: Path | None = None) -> ClipInfo | Non
             if has_gpmf
             else {"accl_mag": [], "gyro_mag": [], "gps_speed": []}
         )
+        has_dji_srt = False
+        if not motion["gps_speed"]:
+            srt_path = find_dji_srt(path)
+            if srt_path is not None:
+                dji_data = parse_dji_srt(srt_path, duration_s=duration)
+                if dji_data["gps_speed"]:
+                    motion["gps_speed"] = dji_data["gps_speed"]
+                    has_dji_srt = True
         log(f"  {path.name}  ({duration:.1f}s, {fps:.0f}fps"
             f"{', GPMF' if has_gpmf else ''}"
+            f"{', DJI SRT' if has_dji_srt else ''}"
             f"{', ' + str(len(hilights)) + ' hilights' if hilights else ''})")
         motion_energy = measure_motion_energy(path, duration)
         audio_energy = measure_audio_energy(path, duration)

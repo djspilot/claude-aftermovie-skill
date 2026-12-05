@@ -13,7 +13,6 @@ import os
 import time
 from pathlib import Path
 
-import pytest
 
 from aftermovie import config
 from aftermovie.render.encoder import X264

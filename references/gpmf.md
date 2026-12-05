@@ -1,80 +1,73 @@
 # GPMF Telemetry — Quick Reference
 
-GoPro's metadata format. The skill reads three streams from it:
+GoPro's binary metadata format, parsed in [src/aftermovie/telemetry/gpmf.py](../src/aftermovie/telemetry/gpmf.py). Aftermovie reads four sensor streams from it:
 
-- `ACCL` — 3-axis accelerometer at ~200 Hz. Used for jump/impact detection.
-- `GYRO` — 3-axis gyroscope at ~400 Hz. Available for steady-footage detection (not currently used in the scorer; would be a good addition).
-- `GPS5` — GPS samples at ~18 Hz, each containing `[lat, lon, alt, speed_2d, speed_3d]`. Speed is what the scorer reads.
+- **`ACCL`** — 3-axis accelerometer (~200 Hz). Used for jump/impact detection (`accl_jump` score component).
+- **`GYRO`** — 3-axis gyroscope (~400 Hz). Used for fast-rotation scoring (`gyro_spin` score component) and optional gyro-guided stabilization (`--stabilize`).
+- **`GPS5`** — GPS samples (~18 Hz) containing `[lat, lon, alt, speed_2d, speed_3d]` (HERO5–HERO10).
+- **`GPS9`** — Newer 9-field GPS packet used on HERO11–HERO13 (`[lat, lon, alt, speed_2d, speed_3d, days, secs, dop, fix]`).
+
+Both `GPS5` and `GPS9` populate per-second speed curves for the `gps_speed` score component.
 
 ## Where the data lives
 
-A GoPro MP4 has at least four tracks (`vide`, `soun`, `tmcd`, `meta`). The fifth `meta` track named "GoPro MET" carries the GPMF payload.
+A GoPro MP4 carries a `meta` track (`codec_tag_string=gpmd`, handler `"GoPro MET"`).
 
-ffprobe reveals it:
+Inspect with `ffprobe`:
 
 ```bash
 ffprobe -i GH010001.MP4 -show_streams 2>&1 | grep -A2 'codec_tag_string=gpmd'
 ```
 
-Extracting the raw stream:
+Extract raw stream manually:
 
 ```bash
 ffmpeg -i GH010001.MP4 -map 0:m:handler_name:'GoPro MET' -c copy -f data telemetry.bin
 ```
 
-(The Python code does the equivalent via stream index lookup.)
+`extract_gpmf_track()` in [src/aftermovie/telemetry/gpmf.py](../src/aftermovie/telemetry/gpmf.py) locates the `gpmd` stream index via `ffprobe` and streams it out via `ffmpeg`.
 
-## The format
+## The binary KLV format
 
-GPMF is a binary nested KLV (Key-Length-Value) format:
+GPMF is a nested Key-Length-Value (KLV) format:
 
-```
+```text
 [4-byte FourCC]  [1-byte type]  [1-byte struct size]  [2-byte repeat count]  [payload]
 ```
 
-Payload is 32-bit aligned (pad with zeros to the next 4-byte boundary).
+Payloads are 32-bit aligned (padded with zero bytes to a 4-byte boundary).
 
-Important keys for our purposes:
+Important keys:
 
-| Key  | Meaning                                  |
-|------|------------------------------------------|
-| DEVC | Device container (root)                  |
-| STRM | Stream container                         |
-| STNM | Human-readable stream name               |
-| SCAL | Scale factor — divide raw ints to get real units |
-| SIUN | SI units (e.g. "m/s²")                   |
-| ACCL | Accelerometer samples (3 axes)           |
-| GYRO | Gyroscope samples (3 axes)               |
-| GPS5 | GPS lat/lon/alt/speed_2d/speed_3d        |
-| TMPC | Camera temperature                       |
-| CORI | Camera orientation quaternion (HERO8+)   |
-| IORI | Image orientation quaternion             |
-| GRAV | Gravity vector                           |
+| Key | Meaning |
+| --- | --- |
+| `DEVC` | Device container (root nested container, type `\x00`) |
+| `STRM` | Stream container (nested container, type `\x00`; scopes `SCAL`) |
+| `STNM` | Human-readable stream name |
+| `SCAL` | Scale divisor(s) — divide raw integers to obtain SI units |
+| `SIUN` | SI units (e.g. `m/s²`, `rad/s`) |
+| `ACCL` | Accelerometer samples (3 axes) |
+| `GYRO` | Gyroscope samples (3 axes) |
+| `GPS5` | 5-field GPS samples (`lat, lon, alt, speed_2d, speed_3d`) |
+| `GPS9` | 9-field GPS samples (HERO11–HERO13) |
+| `CORI` / `IORI` | Camera / image orientation quaternions |
+| `GRAV` | Gravity vector |
 
-The type byte tells you what numeric type the payload is:
+Type bytes:
 - `b` int8, `B` uint8, `s` int16, `S` uint16, `l` int32, `L` uint32
 - `f` float32, `d` float64
 - `c` ASCII string
-- `\x00` (null) means the payload is itself a nested GPMF structure
+- `\x00` nested container (`DEVC`, `STRM`, etc.) — recursively descended by `_parse_gpmf_range`
 
-## SCAL modifier — easy to get wrong
+## `SCAL` scoping
 
-The `SCAL` key sets a scale factor that applies to subsequent sensor data *in the same nesting level*. If you see:
+`SCAL` applies only to subsequent sensor entries **within the same `STRM` nesting level**. Our recursive parser resets `SCAL` on each `STRM` boundary and supports single-value, per-axis, integer, and float/double `SCAL` arrays across HERO5–HERO13.
 
-```
-SCAL  s  2  1     [256]
-ACCL  s  6  100   [...]
-```
+## HiLight tags (`HMMT` atom) — separate from GPMF
 
-then each axis of each ACCL sample should be divided by 256 to get m/s².
+HiLight tags live in the MP4 container's `moov/udta/HMMT` atom rather than the GPMF track:
 
-The current parser in `aftermovie.py` handles single-value SCAL and 5-value SCAL (for GPS5), which covers HERO5-HERO13. If GoPro adds a new sensor with a more complex scale structure, that parser will need extending.
-
-## HiLight tags (HMMT atom) — separate from GPMF
-
-HiLight tags are NOT in the GPMF stream. They live in the MP4 header's `moov/udta/HMMT` atom:
-
-```
+```text
 HMMT box:
   uint32 box_size
   4-byte 'HMMT'
@@ -82,16 +75,16 @@ HMMT box:
   uint32 timestamp_ms[count]
 ```
 
-The skill reads these with a direct byte search rather than a full MP4 parser — fragile in theory, robust in practice for GoPro originals.
+[src/aftermovie/telemetry/hilight.py](../src/aftermovie/telemetry/hilight.py) walks top-level ISO BMFF boxes in streaming mode — seeking directly over multi-GB `mdat` video payloads without loading the file into RAM — and descends into `moov → udta → HMMT` (handling both 32-bit and 64-bit `largesize` boxes).
 
-## When this all stops working
+## When telemetry is unavailable
 
-- **Re-encoded clips lose telemetry.** If a user ran the clip through Handbrake or iMovie, the GPMF stream is gone. The analyzer falls back to motion/audio only.
-- **GoPro Quik exports lose HiLight tags.** Per GoPro's own docs, clips created or trimmed inside Quik don't preserve HMMT. Use originals from the SD card.
-- **HEVC/360 modes from MAX/Fusion** have GPMF but with slightly different stream layout. The current parser handles HERO5-13 reliably; MAX/Fusion may need adjustments.
+- **Re-encoded clips lose telemetry.** Clips processed through HandBrake, iMovie, or messaging apps strip the `gpmd` track; the analyzer falls back cleanly to motion energy, audio RMS, sharpness/exposure, and faces.
+- **GoPro Quik exports lose HiLight tags.** Clips trimmed inside Quik drop `HMMT`. Use originals from the SD card.
+- **MAX/Fusion 360 clips** may use slightly different stream layouts; HERO5–HERO13 standard MP4s are directly supported.
 
 ## References
 
-- Full spec: <https://github.com/gopro/gpmf-parser>
-- JavaScript port: <https://github.com/JuanIrache/gopro-telemetry>
-- Telemetry Extractor (GUI): <https://goprotelemetryextractor.com>
+- Official spec: <https://github.com/gopro/gpmf-parser>
+- JavaScript reference: <https://github.com/JuanIrache/gopro-telemetry>
+- Telemetry Extractor: <https://goprotelemetryextractor.com>

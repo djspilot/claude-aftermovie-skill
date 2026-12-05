@@ -65,46 +65,61 @@ fi
 
 # ---- install package ---------------------------------------------------------
 echo "    Installing aftermovie..."
-"${VENV}/bin/pip" install -e "${SKILL_DIR}[all]" --quiet 2>&1 | tail -3 || {
-  echo "    ! mediapipe install failed — face detection / 9:16 reframing will be disabled."
-  echo "    Falling back to install without [faces] extras..."
+if ! "${VENV}/bin/pip" install -e "${SKILL_DIR}[all]" --quiet; then
+  echo "    ! optional [all] extras failed (usually mediapipe) — falling back to [mcp]..."
   "${VENV}/bin/pip" install -e "${SKILL_DIR}[mcp]" --quiet
-}
+fi
 
 # ---- MCP registration --------------------------------------------------------
 # Write a stanza into ~/.claude/.mcp.json so Claude Code auto-spawns the server.
 MCP_CONFIG="${HOME}/.claude/.mcp.json"
 mkdir -p "$(dirname "${MCP_CONFIG}")"
 
-"${VENV}/bin/python" - <<PYEOF
-import json, os
-path = "${MCP_CONFIG}"
-venv_bin = "${VENV}/bin/aftermovie-mcp"
+MCP_CONFIG="${MCP_CONFIG}" VENV="${VENV}" SKILL_DIR="${SKILL_DIR}" DATA_DIR="${DATA_DIR}" \
+"${VENV}/bin/python" - <<'PYEOF'
+import json, os, tempfile
+from pathlib import Path
+
+mcp_path = Path(os.environ["MCP_CONFIG"])
+venv = os.environ["VENV"]
+skill_dir = os.environ["SKILL_DIR"]
+data_dir = os.environ["DATA_DIR"]
+
 try:
-    cfg = json.load(open(path))
+    with mcp_path.open("r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if not isinstance(cfg, dict):
+        cfg = {}
 except (FileNotFoundError, json.JSONDecodeError):
     cfg = {}
+
 cfg.setdefault("mcpServers", {})["aftermovie"] = {
-    "command": venv_bin,
+    "command": str(Path(venv) / "bin" / "aftermovie-mcp"),
     "args": [],
 }
-os.makedirs(os.path.dirname(path), exist_ok=True)
-json.dump(cfg, open(path, "w"), indent=2)
-print(f"    MCP:      registered 'aftermovie' in {path}")
+mcp_path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(dir=str(mcp_path.parent), prefix=".mcp_", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.replace(tmp_name, mcp_path)
+except BaseException:
+    Path(tmp_name).unlink(missing_ok=True)
+    raise
+print(f"    MCP:      registered 'aftermovie' in {mcp_path}")
+
+cfg_out = Path(data_dir) / "config.json"
+cfg_out.parent.mkdir(parents=True, exist_ok=True)
+cfg_out.write_text(json.dumps({
+    "venv": venv,
+    "skill_dir": skill_dir,
+    "data_dir": data_dir,
+}, indent=2), encoding="utf-8")
 PYEOF
 
 # ---- self-check --------------------------------------------------------------
 echo ""
 "${VENV}/bin/aftermovie" doctor
-
-# ---- record paths ------------------------------------------------------------
-cat > "${DATA_DIR}/config.json" <<EOF
-{
-  "venv": "${VENV}",
-  "skill_dir": "${SKILL_DIR}",
-  "data_dir": "${DATA_DIR}"
-}
-EOF
 
 echo ""
 echo "Setup complete."

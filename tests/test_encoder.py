@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
-import pytest
 
 from aftermovie.render.chip import ChipInfo
 from aftermovie.render.encoder import (

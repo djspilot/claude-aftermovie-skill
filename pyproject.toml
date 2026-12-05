@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aftermovie"
-version = "0.2.0"
-description = "GoPro-style beat-synced aftermovie generator — point at a folder + song, get a polished MP4. Claude Code skill with MCP server."
+version = "0.3.0"
+description = "GoPro-style beat-synced aftermovie generator — point at a folder + song, get a polished MP4. Claude Code skill with MCP server and local web GUI."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 license = { text = "MIT" }
 authors = [{ name = "djspilot" }]
 keywords = ["video", "ffmpeg", "gopro", "aftermovie", "claude", "mcp"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
@@ -35,9 +35,17 @@ dependencies = [
 [project.optional-dependencies]
 mcp = ["mcp>=1.0"]
 faces = ["mediapipe==0.10.18"]
-import = ["osxphotos>=0.68", "pyobjc-framework-ImageCaptureCore>=12"]
-all = ["mcp>=1.0", "mediapipe==0.10.18", "osxphotos>=0.68", "pyobjc-framework-ImageCaptureCore>=12"]
-dev = ["pytest>=7", "pytest-timeout>=2"]
+import = [
+    "osxphotos>=0.68; sys_platform == 'darwin'",
+    "pyobjc-framework-ImageCaptureCore>=12; sys_platform == 'darwin'",
+]
+all = [
+    "mcp>=1.0",
+    "mediapipe==0.10.18",
+    "osxphotos>=0.68; sys_platform == 'darwin'",
+    "pyobjc-framework-ImageCaptureCore>=12; sys_platform == 'darwin'",
+]
+dev = ["pytest>=7", "pytest-timeout>=2", "ruff>=0.6"]
 
 [project.scripts]
 aftermovie = "aftermovie.cli:main"
@@ -58,3 +66,11 @@ packages = ["src/aftermovie"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 120
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "B023", "B904", "B905"]

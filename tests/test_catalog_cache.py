@@ -18,7 +18,6 @@ import argparse
 import json
 from pathlib import Path
 
-import pytest
 
 from aftermovie import config, pipeline_runner, state
 from aftermovie.pipeline_runner import AutoOpts, run_auto

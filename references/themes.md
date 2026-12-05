@@ -1,57 +1,69 @@
 # Theme Presets
 
-Themes are bundles of `(LUT + music level + speed-ramp behavior)` chosen to give a coherent feel. Pass `--theme <name>` to the `auto` command.
+Themes are preset bundles of look-and-feel knobs (`lut`, `music_db`, `no_speed_ramp`, `transitions`, `audio_mix`, `pace`) defined in [src/aftermovie/themes.py](../src/aftermovie/themes.py) (`THEMES` + `ThemeResolver`).
 
-## cinematic (default)
+Pass `--theme <name>` to the CLI, pick one in `aftermovie select`, or set `AFTERMOVIE_THEME=<name>` in `~/.aftermovie/aftermovie.env`. Precedence is always:
 
-- LUT: `cinematic.cube` — neutral with slightly cool shadows, gentle S-curve contrast, lifted blacks
-- Music: -10 dB (the visuals carry more weight than the song)
-- Speed ramping: on
-- Use for: travel, landscape, drone, anything where you want a "movie trailer" feel
+`built-in defaults` < `theme preset` < `env file` < `explicit CLI / tool flags`
 
-## punchy
+## Built-in themes
 
-- LUT: `punchy.cube` — heavier contrast, slightly more saturation, deeper blacks
-- Music: -6 dB (loud, the music drives the edit)
-- Speed ramping: on
-- Use for: sports, action sports, mountain biking, surfing, snowboarding — anything where you want the cuts to hit hard
+### `cinematic`
+- **LUT**: `cinematic.cube` — neutral with slightly cool shadows, gentle S-curve contrast, lifted blacks
+- **Music**: `-9.0 dB`
+- **Pace**: `medium`
+- **Transitions**: `soft` (glide-y crossfades)
+- **Audio mix**: `ducked`
+- **Speed ramping**: on
+- **Use for**: travel, landscapes, drone, movie-trailer recaps
 
-## chill
+### `punchy`
+- **LUT**: `punchy.cube` — heavier contrast, punchier saturation, deeper blacks
+- **Music**: `-6.0 dB` (hotter music driving the edit)
+- **Pace**: `fast`
+- **Transitions**: `auto` (crossfades + whip wipes on peak cuts)
+- **Audio mix**: `ducked`
+- **Speed ramping**: on
+- **Use for**: sports, action, MTB, snowboarding, hype reels
 
-- LUT: `chill.cube` — desaturated, warm, soft contrast
-- Music: -10 dB
-- Speed ramping: off (clips play at 1x for a more relaxed feel)
-- Use for: lifestyle, B-roll, food, slow travel, hangouts
+### `chill`
+- **LUT**: `chill.cube` — desaturated, warm, soft contrast
+- **Music**: `-10.0 dB`
+- **Pace**: `slow`
+- **Transitions**: `soft`
+- **Audio mix**: `ducked`
+- **Speed ramping**: off (clips stay at 1×)
+- **Use for**: lifestyle, B-roll, food, hangouts, slow travel
 
-## nostalgic
+### `nostalgic`
+- **LUT**: `nostalgic.cube` — warm highlights, lifted blacks, subtle film fade
+- **Music**: `-10.0 dB`
+- **Pace**: `medium`
+- **Transitions**: `soft`
+- **Audio mix**: `ducked`
+- **Speed ramping**: on
+- **Use for**: family videos, throwback edits, retrospectives
 
-- LUT: `nostalgic.cube` — yellow-shifted highlights, lifted blacks, slight fade, film-look
-- Music: -10 dB
-- Speed ramping: on
-- Use for: family video, throwback edits, retrospectives
+## Knobs controlled by themes (and overridable)
 
-## Custom themes
+- **`lut`**: `.cube` file stem from `assets/luts/` or absolute path. Pass `--lut none` (or `off`) to disable color grading even when a theme is active.
+- **`audio_mix`** ∈ `{"music_only", "ducked", "clip_only"}`: all four themes default to `ducked` so voices and ambient reactions stay intelligible under the soundtrack via `sidechaincompress`.
+- **`transitions`** ∈ `{"cut", "soft", "auto"}`:
+  - `cut` — hard cuts on the beat (uses the fastest concat path).
+  - `soft` — smooth crossfades between cuts.
+  - `auto` — crossfades plus directional whip wipes on high-energy beats (static stills stay on fades/cuts, never whips).
+- **`pace`** ∈ `{"slow", "medium", "fast"}`: controls beat-slot cut density across song sections.
+- **`titles`**: optional `{kind, text, duration_s, at_s?}` cards (`intro`, `outro`, or timed overlays), rendered as PIL PNGs so they work even on ffmpeg builds without `libfreetype`.
 
-Drop a `.cube` file in `assets/luts/` and reference it by stem name (e.g. `mytheme.cube` → `--lut mytheme`). Or pass an absolute path.
+## Custom LUTs, fonts, and themes
 
-If you want a full custom theme (LUT + audio levels + ramp policy), edit the `THEMES` dict in `src/aftermovie/config.py`.
+- **Custom LUTs**: Drop any `.cube` file into `assets/luts/` and pass `--lut <stem>` (or pass an absolute path).
+- **Custom fonts**: Drop `.ttf`/`.otf` files into `assets/fonts/` (names containing `display` are preferred for big intro titles; `sans` for subtle captions). Falls back to system fonts (Helvetica/Arial/DejaVu) if empty.
+- **Custom themes**: Add an entry to `THEMES` in [src/aftermovie/themes.py](../src/aftermovie/themes.py).
 
-## Phase-3 additions
+## Prompt-to-theme mapping
 
-Beyond LUT + music level + speed-ramp, plans now carry three more fields that the CLI and MCP both surface:
-
-- `audio_mix` ∈ `{"music_only", "ducked", "clip_only"}` — `ducked` keeps clip audio and side-chain-compresses the music under the voice band, so voices stay intelligible. Default per theme:
-  - cinematic, punchy → `music_only`
-  - chill, nostalgic → `ducked`
-- `transitions` ∈ `{"cut", "auto"}` — `auto` lets the scorer place crossfades and whip wipes on structural beats (max ~3 whips per edit). Pure-cut plans stay on the fast concat path; any non-cut switches the render to filter_complex (slower but allows transitions and titles).
-- `titles` — list of `{kind, text, duration_s, at_s?}` entries. `kind` is `intro`, `outro`, or a free-floating timed card. Titles are rendered as PIL PNGs and ffmpeg-overlaid, so they work even on minimal ffmpeg builds without libfreetype.
-
-Per-cut, `entries[i].transition_in = {kind, duration_s, direction?}` decides how a single cut blends with the previous one.
-
-## Theme typography
-
-When a title is rendered, the active theme picks the typeface, size, color, and shadow. Drop your own TTF/OTF fonts into `assets/fonts/` (a file containing `display` in the filename is preferred for big intro cards; one containing `sans` is preferred for chill captions). If `assets/fonts/` is empty, we fall back to a system font (Helvetica/Arial/DejaVu).
-
-## Why these defaults
-
-The four presets cover the common requests: "make it look like a movie," "make it hit hard," "make it feel chill," "make it feel like an old memory." If a user asks for "epic," map to `punchy`. "Cinematic" or "professional" → `cinematic`. "Vibe" or "aesthetic" → `chill`. "Throwback" or "memories" → `nostalgic`.
+- "epic" / "hype" / "intense" → `punchy`
+- "cinematic" / "movie" / "moody" → `cinematic`
+- "vibe" / "chill" / "aesthetic" / "lofi" → `chill`
+- "throwback" / "memories" / "old school" → `nostalgic`

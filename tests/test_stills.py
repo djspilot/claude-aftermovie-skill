@@ -8,7 +8,6 @@ import pytest
 from PIL import Image
 
 from aftermovie.analyze.stills import (
-    STILL_EXTS,
     find_stills_excluding_live_pairs,
     materialize_still,
 )

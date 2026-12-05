@@ -1,85 +1,80 @@
 # The Aftermovie Editing Recipe
 
 Read this file when:
-- The user asks why a specific clip was/wasn't chosen
-- The user wants to understand or change the scoring weights
-- You're tuning the output for a specific genre or mood
-- Adding a new feature to the scorer
+- The user asks why a specific clip was or wasn't chosen
+- The user wants to understand or tune the scoring weights
+- You're diagnosing pacing, duplicate clips, or transition choices
+- Adding a new signal to the scorer
 
-## The five forces shaping the output
+The canonical component registry lives in [src/aftermovie/score/components.py](../src/aftermovie/score/components.py) and the scoring/selection logic lives in [src/aftermovie/score/scorer.py](../src/aftermovie/score/scorer.py).
 
-Every cut in an aftermovie answers a question: *given this beat in the music, which clip should be on screen?* The scorer combines five signals to answer:
+## The 11 scoring components
 
-### 1. User intent (HiLight tags)
+Every candidate window is scored by summing named components recorded into `plan.json` (`entries[i].components` and `entries[i].reasons`, also visualized in the `aftermovie select` inspector):
 
-Weight: **10x** — overwhelms everything else.
+### Positive boosts
 
-When a GoPro user pressed the side button during recording, they explicitly said "this moment matters." That signal beats any algorithmic guess. If a HiLight tag falls inside a candidate window, that candidate wins almost regardless of other scores. iPhone footage and most other sources don't have HiLight tags, so this only fires on GoPro originals.
+| Component | Weight / Magnitude | What triggers it |
+| --- | --- | --- |
+| `hilight_tag` | `+10.0` | A GoPro HiLight tag (`HMMT` atom) falls inside the candidate window. User-pressed tags beat purely algorithmic guesses. |
+| `accl_jump` | `+3.0` (high) / `+1.5` (moderate) | Peak GPMF accelerometer magnitude exceeds impact/jump thresholds (above ~15 m/s² or ~12 m/s² vs 9.8 m/s² gravity). |
+| `gps_speed` | `+2.0` | Window's GPS speed (`GPS5` or `GPS9`) reaches ≥80% of the clip's max speed (apex of a run or turn). |
+| `user_favorite` | `+2.0` | Source clip is starred (`★`) in the folder's `.aftermovie-preferences.json` sidecar (from `aftermovie select`). |
+| `motion` | `mean × 1.5` | Per-second luma frame-difference energy (`signalstats YDIF`) — works on every camera (iPhone, drone, mirrorless, GoPro). |
+| `audio_peak` | `+1.5` | Window's audio loudness spikes above the clip's own 85th percentile and an absolute floor (cheers, laughs, impacts — not steady ambient noise). |
+| `gyro_spin` | `+1.5` | Peak GPMF gyroscope rotation rate exceeds fast-spin/whip thresholds (tricks, rapid pans, action). |
+| `audio` | `mean × 1.0` | Normalized per-second audio RMS energy across the window. |
+| `face` | `+0.5` | At least one MediaPipe face detection falls inside the window. |
 
-### 2. Telemetry-driven action (GoPro only)
+### Quality penalties
 
-Weight: **1.5x – 3x**, depending on intensity.
+| Component | Weight / Magnitude | What triggers it |
+| --- | --- | --- |
+| `blurry` | `-1.5` | Window's Laplacian sharpness sits in the clip's bottom 30th percentile (motion blur, misfocus, lens cover). |
+| `poor_exposure` | `-1.5` | Window's mean exposure is crushed (`<0.25`) or blown out (`>0.85`). |
 
-The accelerometer magnitude at rest is ~9.8 m/s² (gravity alone). A jump, drop, or impact produces a brief spike to 15-30+. The scorer treats anything above 15 m/s² as a "high accel" event and above 12 as "moderate."
+## Deduplication, variety & burst control
 
-GPS speed peaks (the fastest moment in a clip relative to the rest of that same clip) get a 2x bonus. This catches the top of a run, the apex of a jump, the climax of a turn.
+High raw scores alone aren't enough to make a good montage. Before and during beat-slot selection, the scorer enforces four editorial guardrails:
 
-### 3. Universal motion energy
+1. **Per-source cap (`moments_per_source`)** — limits how many cuts one source file can contribute (default `1` for rich variety; increase via `--moments-per-source` or the GUI drawer for small folders).
+2. **Perceptual & semantic deduplication** — computes dHash/pHash and optional MobileNetV3 embeddings so near-identical takes or bursts of the same shot aren't placed back-to-back (tunable via `--visual-dup-threshold`).
+3. **Capture-time burst suppression (`burst_window_s`)** — avoids packing multiple cuts recorded within a few seconds of each other unless they are genuinely distinct.
+4. **Chronological & narrative flow** — prefers gentle forward chronological progression (or strict chronological order with `--strict-chronological`) and pairs compatible portrait stills into side-by-side duo collages in landscape edits.
 
-Weight: **1.5x** of the per-second motion magnitude.
+## Song structure & pacing
 
-For iPhone, drone, mirrorless — anything without GPMF — we fall back to frame-to-frame luma difference (`signalstats YDIF` in ffmpeg). It's a crude but reliable proxy for "stuff is happening on screen." A locked-off interview shot scores low; a tracking shot of a moving subject scores high.
+Librosa analyzes the song (cached on disk under `~/.skills-data/aftermovie/song-cache/`) for tempo, beat grid, downbeats, intro boundary, and structural sections (`intro`, `verse`, `build`, `chorus`, `outro`):
 
-### 4. Audio energy
-
-Weight: **1x** of normalized audio RMS.
-
-Cheering, voices, impact sounds. We don't classify what the audio *is*, just how loud it is relative to baseline. This nicely catches moments humans react to even when the camera was still.
-
-### 5. Repetition penalty
-
-After a source file has contributed three sub-clips to the edit, further candidates from that file are skipped. This is what prevents the edit from being 90% one clip, even if that clip is great.
-
-## Pacing — why cuts land where they do
-
-The scorer uses the song's beat track from librosa as the cut grid. Two rules shape the timeline:
-
-1. **The first cut waits for the intro to end.** Librosa's onset strength curve tells us when the music actually starts (the percussive entry, the bass drop, whatever). Cutting on the song's first sub-second beat — which is often a quiet intro — feels wrong. We hold on something neutral until the song's energy peaks above its 70th percentile.
-
-2. **Downbeats earn the "hero" clips.** Roughly every fourth beat is a downbeat. These mark the start of a musical bar and they feel structurally important. The highest-scoring clip lands on the first downbeat. Slow-motion is reserved for downbeats too — speed-ramping on a sub-beat looks accidental, but on a downbeat it reads as deliberate emphasis.
+1. **Intro hold** — cuts wait until `intro_end_s` (when onset energy rises meaningfully) so the opening shot breathes with the music rather than chopping on a quiet intro.
+2. **Section-aware phrasing** — `pace` (`slow`, `medium`, `fast`) controls cut density, tightening into faster cuts on `build` and `chorus` sections and relaxing on `verse` / `outro`.
+3. **Hero moments on downbeats** — highest-scoring candidates are prioritized on musical downbeats and section drops (`chorus` / `build` lifts).
 
 ## Speed ramping logic
 
-A clip gets auto-slowed to 0.5x playback when **all three** conditions hold:
+When speed ramping is enabled (all themes except `chill`, unless `--no-speed-ramp` is passed), a cut can receive a smooth speed ramp (e.g., `0.4× → 1.0×` ease-in on impact, or `0.5×` slow-mo) when:
 
-- Source was shot at ≥ 90 fps (so slowed-down playback is still smooth, not stuttery)
-- Lands on a downbeat
-- Was picked because of a motion peak, accel spike, or HiLight tag (something the slow-mo is actually emphasizing)
+- The source was recorded at high frame rate (≥ 90 fps) so slow-motion stays smooth
+- The cut lands on a downbeat / hero slot
+- The candidate was selected for an action signal (`hilight_tag`, `accl_jump`, `motion`, etc.)
 
-If any condition fails, the clip plays at 1.0x. This keeps slow-motion meaningful instead of constant.
+The renderer uses the exact analytical time-warping integral for `setpts` so video PTS increases monotonically through ramps, paired with chained `atempo` filters for audio.
 
-## Why these weights and not others
+## Audio mixing & vertical reframing
 
-The weights were tuned to match the felt pacing of GoPro Quik outputs and YouTube aftermovie compilations. They are not sacred:
+Both features are built in:
 
-- For wedding/family video, lower the accel weight to 0.5x — there are no jumps and the algorithm starts mistaking camera shake for action.
-- For sports content, raise speed_peak and accel weights to 3-4x — those events *are* the story.
-- For travel B-roll where nothing dramatic happens, lean harder on audio and motion-energy (raise both to 2.5x) since they're the only real signal.
+- **Voice-aware ducking (`--audio-mix ducked`)** — keeps clip audio and sidechain-compresses the music track under clip loudness/voices (also supports `music_only` and `clip_only`).
+- **Smooth face-tracked reframing (`--aspect 9:16`)** — linearly interpolates horizontal crop coordinates across detected face bounding boxes so faces stay centered without abrupt 1-second jumps (disable with `--no-reframe`).
+- **Transitions & titles** — `cut`, `soft` (crossfades), or `auto` (crossfades + whip wipes on peaks, never whips on static stills), plus optional PIL-rendered intro/outro title cards.
 
-The user can change these by editing `scripts/aftermovie.py`, in the `score_window` function. Surface that as an option if the user is unhappy with the picks.
+## Tuning weights or debugging a bad edit
 
-## What this skill deliberately doesn't do
+To experiment with custom scoring weights, adjust `score_window` in [src/aftermovie/score/scorer.py](../src/aftermovie/score/scorer.py).
 
-- **Face / smile detection.** GoPro Quik uses it. We skip it in the MVP because it adds a heavy ML dependency (MediaPipe or CoreML) and the motion + audio signals already catch most human-centered moments well enough. Add it later if results feel face-blind.
-- **Scene classification.** Quik knows "this is snow, use the snow LUT." We use one LUT for the whole edit. The user can override per-edit.
-- **Object tracking and reframing.** Quik can crop a horizontal clip to vertical while keeping a face centered. We do center-crop only. For serious vertical output the user is better served by Final Cut or CapCut.
-- **Original clip audio mixed under the music.** The MVP strips clip audio and lays the music on top. Mixing both back in cleanly (ducking the music when a voice is detected, etc.) is doable with `ffmpeg sidechaincompress` but adds enough complexity it's worth waiting until the user asks for it.
+When an edit doesn't feel right:
 
-## Debugging a bad edit
-
-If the output doesn't feel right, walk this list:
-
-1. **Open `plan.json`.** Each entry has `reasons` — that's why the scorer picked it. If everything says `motion_peak` and nothing else, the GPMF telemetry isn't being read. Re-run analyze with verbose logging to confirm.
-2. **Compare `score` values across entries.** If all scores are within 10% of each other, the scorer has no signal to work with (too-uniform footage) — the edit will feel random. Suggest the user vary their source material or accept that nothing will look perfect.
-3. **Check the `beat_time_s` field.** If cuts are landing on weird fractional seconds clustered together, the beat detection didn't lock onto the song. Some songs (very ambient or hip-hop with sparse drums) defeat librosa's tracker. Try a different song or pre-process it through a beat-detection model like `madmom`.
-4. **Look at `intro_end_s` in `song_meta`.** If it's `0.0` for a song that clearly has a long intro, the onset detector failed; the first cut will land in silence. Worth raising the percentile threshold from 70 to 85 in `analyze_song`.
+1. **Inspect `plan.json` or open the Plan inspector in `aftermovie select`.** Every cut lists `components` and `reasons`. If GoPro clips show no `accl_jump` / `gps_speed` / `hilight_tag`, check whether the files were re-encoded (which strips GPMF/HMMT).
+2. **Check score spread.** If every cut has nearly identical scores, the footage has low variance; star (`★`) your favorite clips in `aftermovie select` or add `--theme punchy`.
+3. **Check `beat_time_s` and `song_meta.sections`.** Ambient or beatless tracks can confuse librosa's beat tracker; inspect the energy curve in `aftermovie select` or try a track with clearer percussion.
+4. **Too short / ran out of clips?** Raise `--moments-per-source` (e.g. `2` or `3`) or enable stills (default on).

@@ -1,21 +1,21 @@
 ---
 name: aftermovie
-description: Create GoPro-style beat-synced aftermovies from a folder of mixed footage (GoPro clips, iPhone video, Live Photos, drone, screen recording) plus a song. Triggers whenever the user wants to make a montage, highlight reel, aftermovie, recap, travel video, sports edit, or beat-synced video, and whenever they mention assembling clips automatically. Use this skill even if the user does not say "aftermovie" — "make a video from my trip clips", "edit this folder to music", "GoPro-style edit", "highlight my best moments", or "auto-edit these clips" all count. Runs locally on the user's machine via ffmpeg + librosa + GPMF telemetry, no cloud. Exposes both an MCP server (preferred when connected) and a CLI fallback.
+description: Create GoPro-style beat-synced aftermovies from a folder of mixed footage (GoPro clips, iPhone video, Live Photos, drone, screen recording) plus a song. Triggers whenever the user wants to make a montage, highlight reel, aftermovie, recap, travel video, sports edit, or beat-synced video, and whenever they mention assembling clips automatically. Use this skill even if the user does not say "aftermovie" — "make a video from my trip clips", "edit this folder to music", "GoPro-style edit", "highlight my best moments", or "auto-edit these clips" all count. Runs locally on the user's machine via ffmpeg + librosa + GPMF telemetry, no cloud. Exposes an MCP server (preferred when connected), a local web GUI (`aftermovie select`), and a CLI fallback.
 ---
 
 # Aftermovie
 
-A skill that turns a folder of video clips and a song into a beat-synced highlight video — the GoPro Quik recipe, running natively.
+A skill that turns a folder of video clips/photos and a song into a beat-synced highlight video — the GoPro Quik recipe, running natively.
 
 ## When this skill applies
 
 Use this skill whenever the user wants to assemble multiple clips into a single edited video paced to music. Trigger phrases:
 
 - "Make me a video from my trip footage"
-- "Edit this folder to <song>"
+- "Edit this folder to `<song>`"
 - "Make a GoPro-style edit"
 - "Auto-cut these clips to the beat"
-- "Highlight reel of <event>"
+- "Highlight reel of `<event>`"
 
 Do NOT use this skill for single-clip operations (trimming one video, applying a filter, format conversion). Use plain `ffmpeg` for those.
 
@@ -35,26 +35,36 @@ After setup the user must restart Claude Code once for the MCP server to spawn.
 
 When the MCP server is connected, tools prefixed `mcp__aftermovie__*` are available. Use them for the whole flow. Do NOT fall back to Bash if MCP is available.
 
-1. `mcp__aftermovie__list_themes` — if the user is vague, show the four themes and let them pick.
+1. `mcp__aftermovie__list_themes` / `mcp__aftermovie__aftermovie_list_luts` — if the user is vague, show the four themes or available LUTs and let them pick.
 2. `mcp__aftermovie__analyze_folder({path})` — returns `{job_id, catalog_id, cached}`. If `job_id` is set, poll `get_job` until `status == "done"`. If `cached` is true, the catalog already exists and you can skip straight to step 3.
-3. `mcp__aftermovie__propose_plan({catalog_id, song_path, theme, target_length_s?, aspect})` — synchronous, returns `{plan_id, summary: {n_cuts, total_length_s, sources_used, bpm}}`. Show the summary to the user.
-4. `mcp__aftermovie__get_plan({plan_id})` — fetch full entries if the user wants to see them.
-5. If the user wants changes, `mcp__aftermovie__tweak_plan({plan_id, ops})` returns a new `plan_id`. Supported ops:
+3. `mcp__aftermovie__inspect_clip({catalog_id, clip_path})` — optional deep dive into a specific clip's telemetry, quality, faces, and energy curves.
+4. `mcp__aftermovie__propose_plan({catalog_id, song_path, theme, target_length_s?, aspect})` — synchronous, returns `{plan_id, summary: {n_cuts, total_length_s, sources_used, bpm}}`. Respects per-folder favorites/bans/trims saved from `aftermovie select`. Show the summary to the user.
+5. `mcp__aftermovie__get_plan({plan_id})` — fetch full entries (including `reasons` and `components`) if the user wants to inspect them.
+6. If the user wants changes, `mcp__aftermovie__tweak_plan({plan_id, ops})` returns a new `plan_id`. Supported ops:
    - `{op: "exclude_source", source}` — drop all cuts from one source file
-   - `{op: "set", path, value}` — e.g. `path="music_db", value=-12` or `path="aspect", value="9:16"`
+   - `{op: "remove_entry", beat_index}` — remove a single cut and recompute beat timestamps
+   - `{op: "reorder", from_index, to_index}` — move a cut to a new position in the timeline
+   - `{op: "set", path, value}` — adjust plan-level render settings (e.g. `path="music_db", value=-12`, `path="aspect", value="9:16"`, `path="lut", value="punchy"`)
    - `{op: "swap", beat_index, with_candidate_rank}` — replace one cut with the next-highest-scoring alternative
    - `{op: "pin", beat_index, source, start_s, end_s}` — lock a specific source segment to a beat
-6. `mcp__aftermovie__render_plan({plan_id, output_path})` — returns `{job_id}`. Poll `get_job` until done. Result includes `output_path`, `duration_s`, and `streams`.
+7. `mcp__aftermovie__render_plan({plan_id, output_path, preview?})` — returns `{job_id}`. Poll `get_job` until done. Result includes `output_path`, `duration_s`, and `streams`.
+8. Or use `mcp__aftermovie__auto(...)` for a single-call end-to-end job using the same `resolve_config` defaults as the CLI.
 
-Use `cancel_job` if the user changes their mind during a long render.
+Use `cancel_job` if the user changes their mind during a long analyze or render.
 
-## CLI fallback
+## Interactive Web GUI & CLI fallback
 
-If the MCP server is not connected, use the CLI via Bash. Same pipeline, slightly more verbose.
+If the user prefers curating clips visually (favorites, bans, trim ranges, interactive plan timeline, in-browser playback), suggest:
+
+```bash
+~/.skills-data/aftermovie/venv/bin/aftermovie select <folder> [--song <track>]
+```
+
+If the MCP server is not connected, use the CLI via Bash:
 
 ```bash
 ~/.skills-data/aftermovie/venv/bin/aftermovie auto \
-  --clips <folder> --song <track> --output <out.mp4> [--theme <name>]
+  --clips <folder> --song <track> --output <out.mp4> [--theme <name>] [--preview]
 ```
 
 Or staged:
@@ -63,7 +73,11 @@ Or staged:
 aftermovie analyze --clips <folder> --out catalog.json
 aftermovie score   --catalog catalog.json --song <track> --out plan.json
 aftermovie render  --plan plan.json --output out.mp4
+# Or re-render a preview plan at full quality:
+aftermovie render  --from-plan plan.json --output out-final.mp4
 ```
+
+Other helpful CLI commands: `aftermovie import` (Apple Photos / GoPro SD / USB devices), `aftermovie cache stats|clear`, `aftermovie bench --plan plan.json`, `aftermovie doctor`, `aftermovie init-config`, `aftermovie show-config`.
 
 ## Theme-prompt parsing
 
@@ -84,74 +98,73 @@ Ask up-front ONLY if missing:
 - Clip folder path
 - Song path
 
-Everything else has a sensible default. Show the plan summary (n_cuts, total_length_s, bpm, sources_used) before rendering so the user can intervene. Don't ask "should I render now?" — propose, summarize, render.
+Everything else has a sensible default. Show the plan summary (`n_cuts`, `total_length_s`, `bpm`, `sources_used`) before rendering so the user can intervene. Don't ask "should I render now?" — propose, summarize, render.
 
 ## User-editable defaults (env file)
 
-`aftermovie init-config` writes `~/.aftermovie/aftermovie.env` with every knob the user might want to set as a default: theme, aspect, pace, transitions, audio_mix, music_db, etc. The CLI loads this file at startup so bare `aftermovie auto --clips ... --song ... --output ...` uses the user's preferences.
+`aftermovie init-config` writes `~/.aftermovie/aftermovie.env` with every knob the user might want to set as a default: theme, aspect, pace, transitions, audio_mix, music_db, moments_per_source, etc. Both the CLI and MCP `auto` load this file so bare runs use the user's preferences.
 
-CLI flags always win over the env file; the env file wins over built-in defaults. Run `aftermovie show-config` to inspect the effective values.
-
-If the user says "make all my auto edits ..." (e.g. "always vertical", "always punchy"), point them at this file — that's the right place to set it.
+CLI / tool flags always win over the env file; the env file wins over theme presets and built-in defaults. Run `aftermovie show-config` to inspect the effective values.
 
 ## Output length
 
-The full song does NOT have to be used. Default is `min(song_duration, 90s)` — pass `target_length_s` (MCP) or `--length`/`--max-length` (CLI) to cap shorter. Typical good lengths:
+By default, an edit runs for the **full song duration** (no arbitrary 90s cap). Pass `target_length_s` (MCP) or `--length` / `--max-length` (CLI) to cap shorter. Typical good lengths:
 
-- 30-45s — Instagram/Reels post
-- 60-90s — TikTok / YouTube Short
-- 2-3 min — travel/event highlight reel
+- 30–45s — Instagram / Reels post
+- 60–90s — TikTok / YouTube Short
+- 2–4 min (full song) — travel / event highlight reel
 
-If the user gives no length cue, propose 60s and ask "longer or shorter?" only after they see the first plan. If candidates run out before the target length, the plan just gets shorter — that's fine, no need to retry; tell the user the count.
+If the user gives a platform cue ("Instagram Reel"), cap appropriately (e.g. 45s–60s). If candidates run out before the target length, the plan finishes shorter — tell the user the count (or mention `--moments-per-source` if they want more cuts per source clip).
 
 ## Stills + Live Photos
 
 iPhone photo dumps mix video clips, Live Photos, and still HEIC/JPG. The analyzer handles all three:
 
 - **Native video** (`.mp4 .mov .m4v .insv .lrv`) — used directly.
-- **Live Photo pairs** — when a `*.HEIC`/`*.JPG` has a same-stem `*.MOV` next to it, the still is dropped (the MOV already carries the motion).
-- **Standalone stills** (`.heic .heif .jpg .jpeg .png`) — auto-materialized to 2.5-second mp4 clips with a subtle Ken Burns zoom, cached under `~/.skills-data/aftermovie/cache/stills/`. They participate in scoring like any other short clip.
+- **Live Photo pairs** — when a `*.HEIC`/`*.JPG` shares the same folder and stem as a `*.MOV`, the still is dropped (the MOV already carries the motion).
+- **Single-file Live Photos** — HEIC/JPG files with an embedded MOV payload are extracted automatically when `exiftool` is installed (falls back to a still if `exiftool` is absent).
+- **Standalone stills** (`.heic .heif .jpg .jpeg .png`) — auto-materialized to 2.5-second mp4 clips with a subtle Ken Burns zoom (or side-by-side duo collage for same-moment portraits in landscape edits), cached under `~/.skills-data/aftermovie/cache/stills/`.
 
 Pass `include_stills: false` (MCP) or `--no-stills` (CLI) to ignore photos. `--still-duration N` controls the per-still clip length.
 
-> Single-file Live Photos (HEIC with the MOV embedded as a metadata box) currently degrade to the first frame as a still. Extracting the embedded MOV needs `exiftool` and isn't wired up yet — mention this if a user's "Live Photo" looks frozen in the edit.
-
 ## Iterating on the plan
 
-If the user pushes back on the proposal — "too many cuts from clip_07.mp4" or "make it shorter" — apply tweak ops and re-render:
+If the user pushes back on a specific cut or source — "drop clip_07.mp4", "remove cut #4", "make music quieter" — apply `tweak_plan`:
 
 ```
 tweak_plan({plan_id, ops: [{op: "exclude_source", source: "/Users/.../clip_07.mp4"}]})
-tweak_plan({plan_id, ops: [{op: "set", path: "target_length_s", value: 60}]})
+tweak_plan({plan_id, ops: [{op: "remove_entry", beat_index: 3}]})
+tweak_plan({plan_id, ops: [{op: "set", path: "music_db", value: -12}]})
 ```
 
-If they want a totally different feel, just call `propose_plan` again with a different theme — it's cheap (the catalog is cached).
+If they want a different length, pace, or theme, call `propose_plan` again with the updated `target_length_s` or `theme` — it's fast because both the clip catalog and song analysis are cached on disk.
 
 ## Defaults
 
-- **Length**: song duration, capped at 90s.
-- **Aspect**: 16:9.
-- **Theme**: `cinematic` if not specified.
-- **Resolution**: 1080p. `--res 3840x2160` for 4K.
+- **Length**: full song duration (no cap unless specified).
+- **Aspect**: `16:9`.
+- **Theme**: none unless specified (in MCP prompts, `cinematic` is a great default when no vibe is named).
+- **Resolution**: 1080p (`1920x1080`, or 720p in `--preview` mode). `--res 3840x2160` for 4K.
 - **FPS**: 30.
+- **Audio mix**: `ducked`.
 
 ## Pipeline summary
 
-1. **Analyze** — scan every video file. For GoPro files extract GPMF telemetry (gyro, accel, GPS speed) + HiLight tags from the HMMT atom. For all clips compute per-second motion energy (signalstats YDIF) and audio RMS. Write `catalog.json`.
-2. **Score** — librosa for tempo + beats + downbeats + intro boundary. Score each candidate sub-clip (motion ×1.5, audio ×1.0, accel jump +3, GPS speed peak +2, HiLight +10, repetition penalty). Greedy-fill beat slots starting after the intro. Write `plan.json`.
-3. **Render** — per-cut ffmpeg passes (trim, scale/crop to aspect, optional speed ramp for slow-mo, LUT). Concat. Mix music on top at `music_db`. Write the MP4.
+1. **Analyze** — scan video files, Live Photos, and stills in parallel (with per-clip disk caching). Extract GoPro GPMF telemetry (`ACCL`, `GYRO`, `GPS5`/`GPS9`) + streaming HiLight tags (`HMMT`), per-second motion energy (`YDIF`), audio RMS, optional face detections, sharpness/exposure quality, and perceptual/semantic embeddings. Write `catalog.json`.
+2. **Score** — librosa tempo + beats + downbeats + intro boundary + song sections (cached on disk). Score every candidate window across 11 components (HiLight, accel jump, GPS speed, gyro spin, motion, audio, audio peak, face, user favorite, blurry/exposure penalties), deduplicate near-identical shots, suppress rapid bursts, and greedy-fill beat slots. Write `plan.json`.
+3. **Render** — parallel per-cut ffmpeg passes (trim, scale/crop or face-tracked reframe, smooth speed ramp, optional stabilization, LUT) with prerender caching. Concat or `filter_complex` transitions + title cards, loudness normalization, and voice-aware sidechain music ducking. Write the MP4.
 
-See `references/recipe.md` for the editorial reasoning, `references/themes.md` for theme specs, `references/gpmf.md` for telemetry format.
+See [references/recipe.md](references/recipe.md) for the editorial reasoning, [references/themes.md](references/themes.md) for theme specs, and [references/gpmf.md](references/gpmf.md) for telemetry format.
 
 ## Vertical output (TikTok / Reels / Shorts)
 
-When the user mentions Instagram, TikTok, Reels, or vertical, set `aspect: "9:16"` in `propose_plan`. If face detection is available (mediapipe installed + model present — `aftermovie doctor` reports it), the renderer auto-reframes each cut to keep faces centered as they move. Pass `reframe: false` to fall back to center-crop.
+When the user mentions Instagram, TikTok, Reels, or vertical, set `aspect: "9:16"` in `propose_plan`. If face detection is available (mediapipe installed + model present — `aftermovie doctor` reports it), the renderer smoothly interpolates the horizontal crop window to keep faces centered as they move. Pass `reframe: false` (`--no-reframe`) to fall back to center-crop.
 
 ## Failure modes to watch for
 
-- **No clips found** — analyzer skipped everything. Tell the user which extensions are supported (`.mp4 .mov .m4v .insv .lrv`).
+- **No clips found** — analyzer skipped everything. Supported extensions: video (`.mp4 .mov .m4v .insv .lrv`) and stills (`.heic .heif .jpg .jpeg .png` unless `--no-stills`).
 - **Song shorter than `target_length_s`** — output is clipped to song length; mention this.
-- **MCP server not registered** — run `setup.sh` again, restart Claude Code.
-- **Slow analyze step** — expected. ~5-10s per minute of source. Reuse `catalog_id` for follow-up `propose_plan` calls.
-- **All clips look the same** — flat-feeling edit. Suggest mixing in B-roll or trying a different song.
-- **Mediapipe unavailable** — face detection / 9:16 reframing degrade to centered crop. Run `aftermovie doctor` to confirm. The skill still works; just no smart reframing.
+- **MCP server not registered** — run `bash scripts/setup.sh` again, restart Claude Code.
+- **Slow first analyze step** — expected on uncached footage (~5–10s per minute of 4K source). Subsequent runs reuse the per-clip analyze cache and `catalog_id`.
+- **All clips look the same** — visual/semantic dedup and burst suppression will prune near-duplicates; suggest mixing in B-roll or raising `moments_per_source` if too few clips remain.
+- **Mediapipe unavailable** — face detection and 9:16 smart reframing degrade gracefully to centered crop. Run `aftermovie doctor` to inspect optional extras.

@@ -251,10 +251,7 @@ async fn handle_sources(State(st): State<Arc<AppState>>) -> Response {
 
         for entry in WalkDir::new(&clips_root).into_iter().filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            if e.depth() > 0 && (name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref())) {
-                return false;
-            }
-            true
+            !(e.depth() > 0 && (name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref())))
         }) {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {

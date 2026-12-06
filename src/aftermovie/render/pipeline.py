@@ -49,7 +49,13 @@ from aftermovie.render.polish import (
 )
 from aftermovie.render.prerender_cache import PrerenderCache, PrerenderOpts
 from aftermovie.render.reframe import crop_x_expr_for_entry
-from aftermovie.render.stabilize import build_stabilize_filter
+from aftermovie.render.stabilize import (
+    build_stabilize_filter,
+    ffmpeg_has_vidstab,
+    hypersmooth_available,
+    normalize_stabilize_mode,
+    stabilize_video_hypersmooth,
+)
 from aftermovie.render.telemetry_hud import render_telemetry_hud_png
 from aftermovie.render.titles import (
     build_overlay_chain,
@@ -259,16 +265,41 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     if input_shim:
         vfilter.append(input_shim)
 
-    # Stabilization: prefer 2-pass libvidstab (vidstabdetect -> vidstabtransform)
-    # when compiled into ffmpeg; falls back cleanly to single-pass deshake.
-    if entry.get("stabilize"):
-        vfilter.append(build_stabilize_filter(
-            src,
-            start_s=float(entry["start_s"]),
-            duration_s=max(0.2, duration),
-            work_dir=out_clip.parent,
-            tag=f"{out_clip.stem}_stab",
-        ))
+    # Stabilization: prefer 2-pass libvidstab when compiled into ffmpeg,
+    # otherwise 2-pass GoPro Quik HyperSmooth (OpenCV optical-flow + rotation +
+    # Gaussian gimbal smoothing), falling back cleanly to ffmpeg deshake.
+    input_src = src
+    input_start_s = float(entry["start_s"])
+    stab_mode = normalize_stabilize_mode(entry.get("stabilize_mode") or entry.get("stabilize"))
+    if stab_mode != "off" and not entry.get("is_still"):
+        if ffmpeg_has_vidstab():
+            vfilter.append(build_stabilize_filter(
+                src,
+                start_s=input_start_s,
+                duration_s=max(0.2, duration),
+                work_dir=out_clip.parent,
+                tag=f"{out_clip.stem}_stab",
+                mode=stab_mode,
+            ))
+        elif hypersmooth_available():
+            stab_tmp = out_clip.parent / f"{out_clip.stem}_hypersmooth.mp4"
+            if stabilize_video_hypersmooth(
+                src,
+                stab_tmp,
+                start_s=input_start_s,
+                duration_s=max(0.25, duration + 0.15),
+                mode=stab_mode,
+                target_w=target_w,
+                target_h=target_h,
+                keep_audio=keep_audio,
+                bitrate="14M" if not is_preview else "3M",
+            ):
+                input_src = stab_tmp
+                input_start_s = 0.0
+            else:
+                vfilter.append("deshake")
+        else:
+            vfilter.append("deshake")
 
     reframe_filter = None
     if (enable_reframe and aspect in ("9:16", "1:1")
@@ -390,7 +421,7 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
 
     cmd = ["ffmpeg", "-y", "-v", "error"]
     audio_input_idx = None
-    if keep_audio and not _source_has_audio(src):
+    if keep_audio and not _source_has_audio(input_src):
         # Inject a silent stereo track matched to the source duration so every
         # prerendered clip carries an audio stream — keeps concat/sidechain stable.
         cmd += ["-f", "lavfi", "-t", f"{duration:.3f}",
@@ -401,8 +432,8 @@ def _prerender_clip(entry: dict, out_clip: Path, *,
     # anullsrc input above stays SW (CPU-side lavfi), which is what we want.
     cmd += hwaccel_input_flags(encoder)
     cmd += [
-        "-ss", f"{entry['start_s']:.3f}",
-        "-i", str(src),
+        "-ss", f"{input_start_s:.3f}",
+        "-i", str(input_src),
         "-vf", vf,
     ]
     video_input_idx = 1 if audio_input_idx is not None else 0
@@ -701,7 +732,13 @@ def cmd_render(args: argparse.Namespace, *,
 
     n_entries = len(entries)
 
-    with tempfile.TemporaryDirectory(prefix="aftermovie_") as tmpdir:
+    # Keep render workdirs inside `<data_dir>/tmp` rather than an inherited
+    # shell TMPDIR that may disappear for long-lived/detached server processes.
+    from aftermovie.config import data_dir as _data_dir
+    tmp_root = _data_dir() / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="aftermovie_", dir=str(tmp_root)) as tmpdir:
         tmp = Path(tmpdir)
         # Pre-build the per-slot render entries + output paths. Doing this
         # upfront keeps the parallel pool ignorant of `_compensated_render_entry`

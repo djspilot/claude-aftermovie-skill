@@ -105,9 +105,11 @@
     planMeta: $("#plan-meta"),
     planUndoBtn: $("#plan-undo-btn"),
     planRedoBtn: $("#plan-redo-btn"),
+    planDedupeBtn: $("#plan-dedupe-btn"),
     planMultiAspectWrap: $("#plan-multi-aspect-wrap"),
     planMultiAspect: $("#plan-multi-aspect"),
     planPreviewBtn: $("#plan-preview-btn"),
+    planExportPreviewBtn: $("#plan-export-preview-btn"),
     planRenderBtn: $("#plan-render-btn"),
     planTitlesBar: $("#plan-titles-bar"),
     planTitleText: $("#plan-title-text"),
@@ -116,24 +118,55 @@
     planChaptersCheck: $("#plan-chapters-check"),
     planApplyTitlesBtn: $("#plan-apply-titles-btn"),
     planTileTemplate: $("#plan-tile-template"),
-    programMonitor: $("#program-monitor"),
-    monitorStage: $("#monitor-stage"),
-    deckA: $("#deck-a"),
-    deckB: $("#deck-b"),
-    deckStill: $("#deck-still"),
-    deckBlack: $("#deck-black"),
-    deckTitleOverlay: $("#deck-title-overlay"),
-    deckTitleMain: $("#deck-title-main"),
-    deckTitleSub: $("#deck-title-sub"),
-    monitorCutHud: $("#monitor-cut-hud"),
-    monitorPrevBtn: $("#monitor-prev-btn"),
-    monitorPlayBtn: $("#monitor-play-btn"),
-    monitorNextBtn: $("#monitor-next-btn"),
-    monitorSplitBtn: $("#monitor-split-btn"),
-    monitorTimecode: $("#monitor-timecode"),
-    monitorProxyStatus: $("#monitor-proxy-status"),
-    monitorScrub: $("#monitor-scrub"),
-    monitorWaveform: $("#monitor-waveform"),
+    livePreviewShell: $("#live-preview-shell"),
+    liveStage: $("#live-stage"),
+    liveBgBlur: $("#live-bg-blur"),
+    liveDeckA: $("#live-deck-a"),
+    liveDeckB: $("#live-deck-b"),
+    liveStill: $("#live-still"),
+    liveBlackVeil: $("#live-black-veil"),
+    liveTitleOverlay: $("#live-title-overlay"),
+    liveTitleMain: $("#live-title-main"),
+    liveTitleSub: $("#live-title-sub"),
+    liveCutPill: $("#live-cut-pill"),
+    liveEnginePill: $("#live-engine-pill"),
+    liveBuffering: $("#live-buffering"),
+    livePrevBtn: $("#live-prev-btn"),
+    livePlayBtn: $("#live-play-btn"),
+    liveNextBtn: $("#live-next-btn"),
+    liveLoopBtn: $("#live-loop-btn"),
+    liveTimecode: $("#live-timecode"),
+    liveQuikSmoothBtn: $("#live-quik-smooth-btn"),
+    liveStabMode: $("#live-stab-mode"),
+    liveAutoPreview: $("#live-auto-preview"),
+    liveProxyMode: $("#live-proxy-mode"),
+    liveScrubber: $("#live-scrubber"),
+    liveScrubberSegments: $("#live-scrubber-segments"),
+    liveScrubberPlayhead: $("#live-scrubber-playhead"),
+    liveQuickEdit: $("#live-quick-edit"),
+    liveEditLabel: $("#live-edit-label"),
+    liveEditWindow: $("#live-edit-window"),
+    liveScoreBars: $("#live-score-bars"),
+    qeSlipBackLg: $("#qe-slip-back-lg"),
+    qeSlipBack: $("#qe-slip-back"),
+    qeSlipFwd: $("#qe-slip-fwd"),
+    qeSlipFwdLg: $("#qe-slip-fwd-lg"),
+    qeTrimShortLg: $("#qe-trim-short-lg"),
+    qeTrimShort: $("#qe-trim-short"),
+    qeTrimLong: $("#qe-trim-long"),
+    qeTrimLongLg: $("#qe-trim-long-lg"),
+    qeSpeed: $("#qe-speed"),
+    qeSpeedSeg: $("#qe-speed-seg"),
+    qeTransition: $("#qe-transition"),
+    qeTransitionSeg: $("#qe-transition-seg"),
+    qeSpotlight: $("#qe-spotlight"),
+    qeStabilize: $("#qe-stabilize"),
+    qeStabSeg: $("#qe-stab-seg"),
+    qePin: $("#qe-pin"),
+    qeSwap: $("#qe-swap"),
+    qeMoveLeft: $("#qe-move-left"),
+    qeMoveRight: $("#qe-move-right"),
+    qeRemove: $("#qe-remove"),
     planInspector: $("#plan-inspector"),
     inspectorTitle: $("#inspector-title"),
     inspectorSubtitle: $("#inspector-subtitle"),
@@ -193,31 +226,22 @@
   }
 
   let isRustEngine = false;
-  let monitorPlaying = false;
-  let monitorTimeS = 0;
-  let monitorTotalS = 0;
-  let monitorActiveCutIdx = -1;
-  let monitorActiveDeck = "a";
-  let monitorRafId = null;
-  let monitorLastWallMs = 0;
-  let monitorWaveformPeaks = [];
-  let monitorWaveformSong = "";
-  let proxyPollTimer = null;
-  let isScrubbingMonitor = false;
+  let rustRealtimePreview = false;
 
   async function loadEngineInfo() {
     if (!els.engineBadge) return;
     try {
       const info = await fetch("/api/engine").then((r) => (r.ok ? r.json() : null));
       if (!info || !info.engine) return;
-      const isRust = info.engine === "rust";
-      isRustEngine = isRust;
-      els.engineBadge.textContent = isRust ? "⚡ Rust" : "Python";
-      els.engineBadge.classList.toggle("is-rust", isRust);
+      isRustEngine = info.engine === "rust";
+      rustRealtimePreview = Boolean(info.realtime_preview || isRustEngine);
+      els.engineBadge.textContent = isRustEngine ? "⚡ Rust" : "Python";
+      els.engineBadge.classList.toggle("is-rust", isRustEngine);
       els.engineBadge.classList.remove("hidden");
-      els.engineBadge.title = isRust
-        ? `Native Rust realtime engine v${info.version || "0.10.0"} (${info.workers || ""} threads)`
-        : `Python editor server v${info.version || "0.10.0"}`;
+      els.engineBadge.title = isRustEngine
+        ? `Native Rust editor server v${info.version || "0.9.0"} (${info.workers || ""} threads, real-time preview)`
+        : `Python editor server v${info.version || "0.9.0"}`;
+      updateLiveEnginePill();
     } catch {
       // Optional endpoint on older servers.
     }
@@ -572,7 +596,18 @@
     }
   }
 
-  function renderPreview() {
+  async function renderPreview() {
+    if (!currentSongPath) {
+      toast("Pick a song first before previewing.", "error");
+      return;
+    }
+    if (!currentPlan) {
+      await generatePlan();
+    }
+    if (currentPlan) {
+      focusAndPlayLivePreview(0);
+      return;
+    }
     return startRender(true);
   }
 
@@ -911,13 +946,14 @@
     els.planMeta.textContent = "";
     if (els.planInspector) els.planInspector.classList.add("hidden");
     if (els.planPreviewBtn) els.planPreviewBtn.classList.add("hidden");
+    if (els.planExportPreviewBtn) els.planExportPreviewBtn.classList.add("hidden");
     if (els.planRenderBtn) els.planRenderBtn.classList.add("hidden");
     if (els.planUndoBtn) els.planUndoBtn.classList.add("hidden");
     if (els.planRedoBtn) els.planRedoBtn.classList.add("hidden");
+    if (els.planDedupeBtn) els.planDedupeBtn.classList.add("hidden");
     if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.add("hidden");
     if (els.planTitlesBar) els.planTitlesBar.classList.add("hidden");
-    stopMonitorPlayback();
-    if (els.programMonitor) els.programMonitor.classList.add("hidden");
+    teardownLivePreview();
     renderGrid();
   }
 
@@ -973,27 +1009,48 @@
     return map;
   }
 
-  function renderPlanTimeline(entries, plan) {
+  function renderPlanTimeline(entries, plan, editContext = null) {
     currentPlan = plan || { entries };
+    const prevPlanKey = [...inPlanPaths].sort().join("\n");
     inPlanPaths.clear();
     for (const e of entries) {
       if (e.source) inPlanPaths.add(e.source);
       if (e.origin_still) inPlanPaths.add(e.origin_still);
     }
+    const nextPlanKey = [...inPlanPaths].sort().join("\n");
     lastPlayingPlanIdx = -1;
     els.planPanel.classList.remove("hidden");
     els.planEmpty.classList.add("hidden");
     if (els.planPreviewBtn) els.planPreviewBtn.classList.remove("hidden");
+    if (els.planExportPreviewBtn) els.planExportPreviewBtn.classList.remove("hidden");
     if (els.planRenderBtn) els.planRenderBtn.classList.remove("hidden");
     if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.remove("hidden");
     updateHistoryButtons(currentPlan);
     syncTitlesBarFromPlan(currentPlan);
 
     const chapterByIdx = mapChapterLabelsByIndex(entries, currentPlan);
+    const sourceCounts = new Map();
+    for (const e of entries) {
+      const k = e.origin_still || e.source || "";
+      if (k) sourceCounts.set(k, (sourceCounts.get(k) || 0) + 1);
+    }
+    let dupCount = 0;
+    for (const c of sourceCounts.values()) {
+      if (c > 1) dupCount += (c - 1);
+    }
+    if (els.planDedupeBtn) {
+      els.planDedupeBtn.classList.remove("hidden");
+      els.planDedupeBtn.classList.toggle("has-dups", dupCount > 0);
+      els.planDedupeBtn.textContent = dupCount > 0
+        ? `🧹 Remove ${dupCount} Duplicate${dupCount === 1 ? "" : "s"}`
+        : "🧹 Deduplicate";
+    }
     els.planTimeline.replaceChildren();
     const frag = document.createDocumentFragment();
     entries.forEach((entry, idx) => {
-      frag.appendChild(buildPlanTile(entry, idx, entries.length, chapterByIdx.get(idx) || null));
+      const k = entry.origin_still || entry.source || "";
+      const isDup = (sourceCounts.get(k) || 0) > 1;
+      frag.appendChild(buildPlanTile(entry, idx, entries.length, chapterByIdx.get(idx) || null, isDup));
     });
     els.planTimeline.appendChild(frag);
     const totalDur = entries.reduce(
@@ -1005,8 +1062,9 @@
     if (plan && plan.target_length_s) bits.push(`target ${Number(plan.target_length_s).toFixed(0)}s`);
     els.planMeta.textContent = bits.join(" · ");
 
-    // Refresh clip grid badges (`✓ Plan` & `+ Plan` buttons) cleanly.
-    if (sources.length) renderGrid();
+    // Only re-render the clip grid when plan membership actually changed so
+    // live edits (slip, trim, speed, transition, reorder, titles) stay <5ms.
+    if (sources.length && prevPlanKey !== nextPlanKey) renderGrid();
 
     if (inspectedEntryIdx != null && inspectedEntryIdx < entries.length) {
       openPlanInspector(inspectedEntryIdx);
@@ -1015,491 +1073,11 @@
       els.planInspector.classList.add("hidden");
     }
     if (lastSongInfo) renderSparkline(lastSongInfo);
-    refreshProgramMonitor(entries, currentPlan);
+    syncLivePreviewWithPlan(currentPlan, editContext);
     syncPlayingPlanTile();
   }
 
-  // -------- Realtime Dual-Deck Program Monitor & Rust Edit-Proxy Engine --------
-  function proxyUrlFor(path) {
-    const endpoint = isRustEngine ? "/api/media/proxy" : "/api/media/clip";
-    return `${endpoint}?path=${encodeURIComponent(path)}`;
-  }
-
-  function formatTimecode(s) {
-    const clamped = Math.max(0, Number(s) || 0);
-    const m = Math.floor(clamped / 60);
-    const sec = (clamped % 60).toFixed(1).padStart(4, "0");
-    return `${String(m).padStart(2, "0")}:${sec}`;
-  }
-
-  function computeCutWindows(entries) {
-    const wins = [];
-    let cursor = 0;
-    for (let i = 0; i < entries.length; i += 1) {
-      const e = entries[i];
-      const dur = Number(e.out_duration_s) || Math.max(0.3, Number(e.end_s) - Number(e.start_s)) || 1.5;
-      const startT = Number.isFinite(Number(e.beat_time_s)) && Number(e.beat_time_s) >= cursor - 0.05
-        ? Number(e.beat_time_s)
-        : cursor;
-      wins.push({ idx: i, startT, endT: startT + dur, dur, entry: e });
-      cursor = startT + dur;
-    }
-    return { wins, total: cursor };
-  }
-
-  function refreshProgramMonitor(entries, plan) {
-    if (!els.programMonitor || !entries.length) return;
-    els.programMonitor.classList.remove("hidden");
-    const { wins, total } = computeCutWindows(entries);
-    monitorTotalS = total;
-    if (monitorTimeS > total) monitorTimeS = 0;
-
-    if (els.monitorStage) {
-      const aspect = String((plan && plan.aspect) || (els.aspect && els.aspect.value) || "16:9");
-      els.monitorStage.classList.toggle("aspect-9-16", aspect === "9:16");
-      els.monitorStage.classList.toggle("aspect-1-1", aspect === "1:1");
-    }
-
-    const active = findCutAtTime(wins, monitorTimeS);
-    if (active) {
-      activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
-    }
-    updateMonitorTimecodeUI();
-    renderMonitorTitles(monitorTimeS);
-    renderMonitorWaveformCanvas();
-    loadMonitorWaveform();
-    scheduleProxyStatusPoll(true);
-  }
-
-  function findCutAtTime(wins, t) {
-    if (!wins.length) return null;
-    for (const w of wins) {
-      if (t >= w.startT && t < w.endT) return w;
-    }
-    return t >= wins[wins.length - 1].endT ? wins[wins.length - 1] : wins[0];
-  }
-
-  function setDeckVideo(deck, srcUrl, targetTime, rate, shouldPlay) {
-    if (!deck) return;
-    const sameSrc = deck.dataset.srcUrl === srcUrl;
-    if (!sameSrc) {
-      deck.dataset.srcUrl = srcUrl;
-      deck.src = srcUrl;
-      const onLoaded = () => {
-        try {
-          if (Number.isFinite(targetTime) && targetTime >= 0) {
-            deck.currentTime = Math.min(targetTime, Math.max(0, (deck.duration || targetTime + 1) - 0.05));
-          }
-          deck.playbackRate = rate;
-          if (shouldPlay) deck.play().catch(() => {});
-        } catch {}
-      };
-      deck.addEventListener("loadedmetadata", onLoaded, { once: true });
-    } else {
-      try {
-        if (Math.abs((deck.currentTime || 0) - targetTime) > 0.18 && deck.readyState >= 1) {
-          deck.currentTime = targetTime;
-        }
-        deck.playbackRate = rate;
-        if (shouldPlay && deck.paused) deck.play().catch(() => {});
-        if (!shouldPlay && !deck.paused) deck.pause();
-      } catch {}
-    }
-  }
-
-  function preloadNextMonitorDeck(standbyDeck, nextEntry) {
-    if (!standbyDeck || !nextEntry || !nextEntry.source) return;
-    const src = nextEntry.source;
-    if (Boolean(nextEntry.origin_still) && !String(src).toLowerCase().endsWith(".mp4")) return;
-    const url = proxyUrlFor(src);
-    const startS = Number(nextEntry.start_s || 0);
-    if (standbyDeck.dataset.srcUrl !== url) {
-      standbyDeck.dataset.srcUrl = url;
-      standbyDeck.src = url;
-      standbyDeck.addEventListener("loadedmetadata", () => {
-        try {
-          standbyDeck.currentTime = startS;
-          standbyDeck.pause();
-        } catch {}
-      }, { once: true });
-    } else if (standbyDeck.readyState >= 1 && Math.abs((standbyDeck.currentTime || 0) - startS) > 0.2) {
-      try {
-        standbyDeck.currentTime = startS;
-        standbyDeck.pause();
-      } catch {}
-    }
-  }
-
-  function activateMonitorCut(idx, offsetInCut = 0, withTransition = false, winsArg = null) {
-    if (!currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    const wins = winsArg || computeCutWindows(entries).wins;
-    const win = wins[idx];
-    if (!win) return;
-    const entry = win.entry;
-    const prevIdx = monitorActiveCutIdx;
-    monitorActiveCutIdx = idx;
-
-    const displayPath = entry.origin_still || entry.source || "";
-    const srcPath = entry.source || displayPath;
-    const isStill = Boolean(entry.origin_still) && !String(srcPath).toLowerCase().endsWith(".mp4");
-    const speed = Math.max(0.25, Math.min(4.0, Number(entry.speed_start ?? entry.speed ?? 1)));
-    const targetSrcT = Math.max(0, Number(entry.start_s || 0) + Math.max(0, offsetInCut) * speed);
-    const trKind = (entry.transition_in && entry.transition_in.kind) || "cut";
-
-    if (els.monitorCutHud) {
-      const tags = [`Cut ${idx + 1}/${entries.length}`, basename(displayPath)];
-      if (Math.abs(speed - 1) > 0.05) tags.push(`${speed.toFixed(1)}×`);
-      if (entry.audio_spotlight) tags.push("🎙️ Spotlight");
-      els.monitorCutHud.textContent = tags.join(" · ");
-    }
-
-    // Smooth music ducking when Audio Spotlight is active on this cut.
-    if (els.songAudio) {
-      els.songAudio.volume = entry.audio_spotlight ? 0.42 : 1.0;
-    }
-
-    if (isStill) {
-      if (els.deckA) { els.deckA.pause(); els.deckA.classList.remove("active"); }
-      if (els.deckB) { els.deckB.pause(); els.deckB.classList.remove("active"); }
-      if (els.deckStill) {
-        const thumb = sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(srcPath) || "";
-        if (thumb) els.deckStill.src = thumb;
-        els.deckStill.classList.remove("hidden", "ken-burns");
-        void els.deckStill.offsetWidth;
-        els.deckStill.classList.add("active", "ken-burns");
-      }
-    } else {
-      if (els.deckStill) els.deckStill.classList.add("hidden");
-      const switchedCut = prevIdx !== idx;
-      if (switchedCut) {
-        monitorActiveDeck = monitorActiveDeck === "a" ? "b" : "a";
-      }
-      const activeDeck = monitorActiveDeck === "a" ? els.deckA : els.deckB;
-      const standbyDeck = monitorActiveDeck === "a" ? els.deckB : els.deckA;
-      if (activeDeck) {
-        activeDeck.classList.remove("tr-crossfade", "tr-whip", "whip-enter");
-        if (withTransition && trKind === "crossfade") activeDeck.classList.add("tr-crossfade");
-        if (withTransition && trKind === "whip") {
-          activeDeck.classList.add("tr-whip", "whip-enter");
-          requestAnimationFrame(() => activeDeck.classList.remove("whip-enter"));
-        }
-        if (withTransition && trKind === "fadeblack" && els.deckBlack) {
-          els.deckBlack.classList.add("flash");
-          setTimeout(() => els.deckBlack && els.deckBlack.classList.remove("flash"), 190);
-        }
-        const allowClipAudio = Boolean(entry.audio_spotlight)
-          || (els.audioMix && els.audioMix.value === "clip_only");
-        activeDeck.muted = !allowClipAudio;
-        setDeckVideo(activeDeck, proxyUrlFor(srcPath), targetSrcT, speed, monitorPlaying);
-        activeDeck.classList.add("active");
-      }
-      if (standbyDeck) {
-        standbyDeck.muted = true;
-        standbyDeck.classList.remove("active");
-        standbyDeck.pause();
-        const nextWin = wins[idx + 1];
-        if (nextWin) preloadNextMonitorDeck(standbyDeck, nextWin.entry);
-      }
-    }
-
-    // Highlight matching timeline tile
-    if (els.planTimeline) {
-      for (const tile of els.planTimeline.children) {
-        const isMatch = Number(tile.dataset.index) === idx;
-        tile.classList.toggle("is-playing", isMatch);
-        if (isMatch && monitorPlaying && switchedCutSafe(prevIdx, idx) && typeof tile.scrollIntoView === "function") {
-          tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
-        }
-      }
-    }
-  }
-
-  function switchedCutSafe(prevIdx, idx) {
-    return prevIdx !== idx;
-  }
-
-  function renderMonitorTitles(t) {
-    if (!els.deckTitleOverlay || !currentPlan) return;
-    const cards = Array.isArray(currentPlan.titles) ? currentPlan.titles : [];
-    let match = null;
-    for (const c of cards) {
-      if (!c || !c.text) continue;
-      const dur = Number(c.duration_s || 2.2);
-      if (c.kind === "intro" && t >= 0 && t <= dur) {
-        match = c;
-        break;
-      }
-      if (c.kind === "chapter") {
-        const s = Number(c.start_s ?? 0);
-        if (t >= s && t <= s + dur) {
-          match = c;
-          break;
-        }
-      }
-      if (c.kind === "outro" && monitorTotalS > 0 && t >= Math.max(0, monitorTotalS - dur)) {
-        match = c;
-        break;
-      }
-    }
-    if (!match) {
-      els.deckTitleOverlay.classList.add("hidden");
-      return;
-    }
-    els.deckTitleOverlay.classList.remove("hidden");
-    els.deckTitleOverlay.classList.toggle("lower-third", match.kind === "chapter");
-    if (els.deckTitleMain) els.deckTitleMain.textContent = String(match.text || "");
-    if (els.deckTitleSub) els.deckTitleSub.textContent = String(match.subtitle || "");
-  }
-
-  function updateMonitorTimecodeUI() {
-    if (els.monitorTimecode) {
-      els.monitorTimecode.textContent = `${formatTimecode(monitorTimeS)} / ${formatTimecode(monitorTotalS)}`;
-    }
-    if (els.monitorPlayBtn) {
-      els.monitorPlayBtn.textContent = monitorPlaying ? "⏸ Pause" : "▶ Play";
-    }
-    if (els.monitorScrub && monitorTotalS > 0) {
-      els.monitorScrub.setAttribute(
-        "aria-valuenow",
-        String(Math.round((monitorTimeS / monitorTotalS) * 100)),
-      );
-    }
-  }
-
-  function startMonitorPlayback() {
-    if (!currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    if (!entries.length) return;
-    if (monitorTimeS >= monitorTotalS - 0.05) monitorTimeS = 0;
-    monitorPlaying = true;
-    monitorLastWallMs = performance.now();
-    const startOffset = Number(currentPlan.song_start_s || 0);
-    if (els.songAudio && currentSongPath) {
-      try {
-        els.songAudio.currentTime = startOffset + monitorTimeS;
-        els.songAudio.play().catch(() => {});
-      } catch {}
-    }
-    const { wins } = computeCutWindows(entries);
-    const active = findCutAtTime(wins, monitorTimeS);
-    if (active) activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
-    updateMonitorTimecodeUI();
-    if (monitorRafId) cancelAnimationFrame(monitorRafId);
-    monitorRafId = requestAnimationFrame(monitorTick);
-  }
-
-  function stopMonitorPlayback() {
-    monitorPlaying = false;
-    if (monitorRafId) {
-      cancelAnimationFrame(monitorRafId);
-      monitorRafId = null;
-    }
-    if (els.deckA) els.deckA.pause();
-    if (els.deckB) els.deckB.pause();
-    if (els.songAudio && !els.songAudio.paused) els.songAudio.pause();
-    updateMonitorTimecodeUI();
-  }
-
-  function toggleMonitorPlayback() {
-    if (monitorPlaying) stopMonitorPlayback();
-    else startMonitorPlayback();
-  }
-
-  function seekMonitorToTimeline(t) {
-    if (!currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    if (!entries.length) return;
-    const { wins, total } = computeCutWindows(entries);
-    monitorTotalS = total;
-    monitorTimeS = Math.max(0, Math.min(total, t));
-    const startOffset = Number(currentPlan.song_start_s || 0);
-    if (els.songAudio && currentSongPath && els.songAudio.readyState >= 1) {
-      try {
-        els.songAudio.currentTime = startOffset + monitorTimeS;
-        updateSparklinePlayhead();
-      } catch {}
-    }
-    const active = findCutAtTime(wins, monitorTimeS);
-    if (active) {
-      activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
-    }
-    renderMonitorTitles(monitorTimeS);
-    updateMonitorTimecodeUI();
-    renderMonitorWaveformCanvas();
-  }
-
-  function monitorTick(nowMs) {
-    if (!monitorPlaying || !currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    if (!entries.length) {
-      stopMonitorPlayback();
-      return;
-    }
-    const { wins, total } = computeCutWindows(entries);
-    monitorTotalS = total;
-    const startOffset = Number(currentPlan.song_start_s || 0);
-
-    // Lock master clock to song audio when playing smoothly, else wall-clock fallback.
-    if (els.songAudio && currentSongPath && !els.songAudio.paused && Number.isFinite(els.songAudio.currentTime)) {
-      monitorTimeS = Math.max(0, els.songAudio.currentTime - startOffset);
-    } else {
-      const dt = Math.min(0.12, Math.max(0, (nowMs - monitorLastWallMs) / 1000));
-      monitorTimeS += dt;
-    }
-    monitorLastWallMs = nowMs;
-
-    if (monitorTimeS >= total) {
-      monitorTimeS = total;
-      stopMonitorPlayback();
-      renderMonitorWaveformCanvas();
-      return;
-    }
-
-    const active = findCutAtTime(wins, monitorTimeS);
-    if (active && active.idx !== monitorActiveCutIdx) {
-      activateMonitorCut(active.idx, monitorTimeS - active.startT, true, wins);
-    }
-    renderMonitorTitles(monitorTimeS);
-    updateMonitorTimecodeUI();
-    renderMonitorWaveformCanvas();
-    monitorRafId = requestAnimationFrame(monitorTick);
-  }
-
-  function jumpMonitorCut(delta) {
-    if (!currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    const { wins } = computeCutWindows(entries);
-    if (!wins.length) return;
-    const cur = monitorActiveCutIdx >= 0 ? monitorActiveCutIdx : 0;
-    const next = Math.max(0, Math.min(wins.length - 1, cur + delta));
-    seekMonitorToTimeline(wins[next].startT);
-    openPlanInspector(next);
-  }
-
-  function splitAtMonitorPlayhead() {
-    if (!currentPlan) return;
-    const entries = extractPlanEntries(currentPlan);
-    const { wins } = computeCutWindows(entries);
-    const active = findCutAtTime(wins, monitorTimeS);
-    if (!active) return;
-    const rawOffset = monitorTimeS - active.startT;
-    const offset = (rawOffset > 0.25 && rawOffset < active.dur - 0.25)
-      ? rawOffset
-      : active.dur * 0.5;
-    editPlan([{ op: "split", index: active.idx, at_offset_s: Number(offset.toFixed(3)) }], active.idx);
-    toast(`Split cut #${active.idx + 1} at +${offset.toFixed(1)}s`, "ok");
-  }
-
-  async function loadMonitorWaveform() {
-    if (!currentSongPath || monitorWaveformSong === currentSongPath) return;
-    monitorWaveformSong = currentSongPath;
-    try {
-      const res = await fetch("/api/media/waveform?buckets=360");
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data.peaks) && data.peaks.length) {
-        monitorWaveformPeaks = data.peaks;
-        renderMonitorWaveformCanvas();
-      }
-    } catch {
-      // Optional fast Rust waveform endpoint
-    }
-  }
-
-  function renderMonitorWaveformCanvas() {
-    const canvas = els.monitorWaveform;
-    if (!canvas || !currentPlan) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
-
-    const entries = extractPlanEntries(currentPlan);
-    const { wins, total } = computeCutWindows(entries);
-    if (total <= 0) return;
-
-    // 1. Highlight active cut span
-    const activeWin = wins[monitorActiveCutIdx];
-    if (activeWin) {
-      const x0 = (activeWin.startT / total) * w;
-      const x1 = (activeWin.endT / total) * w;
-      ctx.fillStyle = "rgba(78, 161, 255, 0.16)";
-      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
-    }
-
-    // 2. Waveform peak bars (from Rust /api/media/waveform or song_info fallback)
-    const peaks = monitorWaveformPeaks.length
-      ? monitorWaveformPeaks
-      : (lastSongInfo && Array.isArray(lastSongInfo.energy_curve_samples) ? lastSongInfo.energy_curve_samples : []);
-    if (peaks.length) {
-      const barW = Math.max(1.5, w / peaks.length);
-      const playedX = (monitorTimeS / total) * w;
-      for (let i = 0; i < peaks.length; i += 1) {
-        const amp = Math.max(0.06, Math.min(1, Number(peaks[i]) || 0));
-        const bh = amp * (h - 10);
-        const x = (i / peaks.length) * w;
-        ctx.fillStyle = x <= playedX ? "rgba(78, 161, 255, 0.85)" : "rgba(154, 160, 170, 0.35)";
-        ctx.fillRect(x, (h - bh) * 0.5, Math.max(1, barW - 0.8), bh);
-      }
-    }
-
-    // 3. Cut boundary ticks
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-    ctx.lineWidth = 1;
-    for (const win of wins) {
-      const x = Math.round((win.startT / total) * w) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-
-    // 4. Playhead needle
-    const px = Math.max(1, Math.min(w - 1, (monitorTimeS / total) * w));
-    ctx.strokeStyle = "#ff4d5e";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(px, 0);
-    ctx.lineTo(px, h);
-    ctx.stroke();
-  }
-
-  async function scheduleProxyStatusPoll(kickWarm = false) {
-    if (!els.monitorProxyStatus || !isRustEngine) return;
-    if (proxyPollTimer) {
-      clearTimeout(proxyPollTimer);
-      proxyPollTimer = null;
-    }
-    try {
-      if (kickWarm) {
-        await fetch("/api/proxies/warm", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        }).catch(() => {});
-      }
-      const st = await fetch("/api/proxies/status").then((r) => (r.ok ? r.json() : null));
-      if (!st || !st.total) {
-        els.monitorProxyStatus.classList.add("hidden");
-        return;
-      }
-      els.monitorProxyStatus.classList.remove("hidden");
-      const allReady = st.ready >= st.total;
-      els.monitorProxyStatus.classList.toggle("ready", allReady);
-      els.monitorProxyStatus.textContent = allReady
-        ? `⚡ ${st.ready}/${st.total} Proxies ready`
-        : `⚡ Proxies ${st.ready}/${st.total}…`;
-      if (!allReady) {
-        proxyPollTimer = setTimeout(() => scheduleProxyStatusPoll(false), 1200);
-      }
-    } catch {
-      // ignore poll failure
-    }
-  }
-
-  function buildPlanTile(entry, idx = 0, total = 1, chapterLabel = null) {
+  function buildPlanTile(entry, idx = 0, total = 1, chapterLabel = null, isDup = false) {
     const node = els.planTileTemplate.content.firstElementChild.cloneNode(true);
     const img = node.querySelector(".plan-thumb");
     const transitionBadge = node.querySelector(".plan-transition");
@@ -1568,6 +1146,7 @@
       reasonsEl.appendChild(pill);
     };
     if (chapterLabel) addSmartPill(chapterLabel, "pill-day");
+    if (isDup) addSmartPill("🔁 Dup", "pill-dup");
     if (entry.audio_spotlight || Number(entry.audio_interest || 0) >= 0.7) {
       addSmartPill("🎙️ Spotlight", "pill-spotlight");
     }
@@ -1576,6 +1155,10 @@
     }
     if (entry.section === "drop" || entry.drop_punch) {
       addSmartPill("⚡ Drop", "pill-drop");
+    }
+    const stabModeTile = resolveEntryStabilizeMode(entry, currentPlan);
+    if (stabModeTile !== "off") {
+      addSmartPill(`🎥 ${stabModeTile === "locked" ? "Locked" : (stabModeTile === "gentle" ? "Gentle" : "Quik")}`, "pill-stab");
     }
     if (Array.isArray(entry.reasons)) {
       for (const reason of entry.reasons) {
@@ -1637,12 +1220,19 @@
     });
 
     node.addEventListener("click", () => {
-      openPlanInspector(idx);
-      seekSongToPlanEntry(entry);
-      if (currentPlan) {
-        const { wins } = computeCutWindows(extractPlanEntries(currentPlan));
-        if (wins[idx]) seekMonitorToTimeline(wins[idx].startT);
+      inspectedEntryIdx = idx;
+      for (const tile of els.planTimeline.children) {
+        tile.classList.toggle("is-inspected", Number(tile.dataset.index) === idx);
       }
+      if (els.liveScrubberSegments) {
+        for (const seg of els.liveScrubberSegments.children) {
+          seg.classList.toggle("is-inspected", Number(seg.dataset.index) === idx);
+        }
+      }
+      jumpLivePreviewToCut(idx, { preservePlay: true });
+    });
+    node.addEventListener("dblclick", () => {
+      openPlanInspector(idx);
     });
 
     const leftBtn = node.querySelector(".plan-move-left");
@@ -1686,7 +1276,7 @@
       inspectedEntryIdx = nextInspectIdx;
       const entries = extractPlanEntries(updated);
       if (!entries.length) showPlanEmpty();
-      else renderPlanTimeline(entries, updated);
+      else renderPlanTimeline(entries, updated, { ops, focusIdx: nextInspectIdx });
     } catch (err) {
       toast(`Could not edit plan: ${err.message}`, "error");
     }
@@ -1698,7 +1288,7 @@
       const updated = await api("POST", "/api/plan/undo", {});
       const entries = extractPlanEntries(updated);
       if (!entries.length) showPlanEmpty();
-      else renderPlanTimeline(entries, updated);
+      else renderPlanTimeline(entries, updated, { ops: [{ op: "undo" }], focusIdx: liveActiveCutIdx });
       toast("Undid last plan change");
     } catch (err) {
       toast(`Undo unavailable: ${err.message}`, "error");
@@ -1711,7 +1301,7 @@
       const updated = await api("POST", "/api/plan/redo", {});
       const entries = extractPlanEntries(updated);
       if (!entries.length) showPlanEmpty();
-      else renderPlanTimeline(entries, updated);
+      else renderPlanTimeline(entries, updated, { ops: [{ op: "redo" }], focusIdx: liveActiveCutIdx });
       toast("Redid plan change");
     } catch (err) {
       toast(`Redo unavailable: ${err.message}`, "error");
@@ -1744,6 +1334,11 @@
     for (const tile of els.planTimeline.children) {
       tile.classList.toggle("is-inspected", Number(tile.dataset.index) === idx);
     }
+    if (els.liveScrubberSegments) {
+      for (const seg of els.liveScrubberSegments.children) {
+        seg.classList.toggle("is-inspected", Number(seg.dataset.index) === idx);
+      }
+    }
 
     const displayPath = entry.origin_still || entry.source || "";
     const startS = Number(entry.start_s || 0);
@@ -1768,7 +1363,7 @@
       vid.muted = true;
       vid.playsInline = true;
       vid.preload = "metadata";
-      vid.src = proxyUrlFor(srcPath);
+      vid.src = `/api/media/clip?path=${encodeURIComponent(srcPath)}`;
       vid.addEventListener("loadedmetadata", () => {
         try {
           if (Number.isFinite(startS) && startS > 0 && startS < (vid.duration || Infinity)) {
@@ -1782,51 +1377,6 @@
         }
       });
       playerCol.appendChild(vid);
-
-      // 8-frame Rust Filmstrip & live In/Out Trim sliders
-      const srcMeta = sources.find((s) => s.path === srcPath);
-      const maxDur = Math.max(endS + 2, Number(srcMeta && srcMeta.duration_s) || endS + 4, 2.0);
-      const filmWrap = document.createElement("div");
-      filmWrap.className = "inspector-filmstrip-wrap";
-      const strip = document.createElement("img");
-      strip.className = "inspector-filmstrip";
-      strip.alt = "Clip filmstrip";
-      strip.loading = "lazy";
-      strip.src = `/api/media/filmstrip?path=${encodeURIComponent(srcPath)}`;
-      strip.addEventListener("error", () => strip.classList.add("hidden"));
-      filmWrap.appendChild(strip);
-
-      const makeTrimRow = (labelText, curVal, onCommit) => {
-        const row = document.createElement("label");
-        row.className = "inspector-trim-row";
-        const lbl = document.createElement("span");
-        lbl.textContent = labelText;
-        const inp = document.createElement("input");
-        inp.type = "range";
-        inp.min = "0";
-        inp.max = maxDur.toFixed(2);
-        inp.step = "0.1";
-        inp.value = Math.min(maxDur, Math.max(0, curVal)).toFixed(2);
-        const valSpan = document.createElement("span");
-        valSpan.textContent = `${Number(inp.value).toFixed(1)}s`;
-        inp.addEventListener("input", () => {
-          valSpan.textContent = `${Number(inp.value).toFixed(1)}s`;
-          try { vid.currentTime = Number(inp.value); } catch {}
-        });
-        inp.addEventListener("change", () => onCommit(Number(inp.value)));
-        row.append(lbl, inp, valSpan);
-        return { row, inp };
-      };
-      const inTrim = makeTrimRow("In", startS, (val) => {
-        const nextEnd = Math.max(val + 0.3, Number(outTrim.inp.value));
-        editPlan([{ op: "trim", index: idx, start_s: val, end_s: nextEnd }], idx);
-      });
-      const outTrim = makeTrimRow("Out", endS, (val) => {
-        const nextStart = Math.min(Number(inTrim.inp.value), Math.max(0, val - 0.3));
-        editPlan([{ op: "trim", index: idx, start_s: nextStart, end_s: Math.max(nextStart + 0.3, val) }], idx);
-      });
-      filmWrap.append(inTrim.row, outTrim.row);
-      playerCol.appendChild(filmWrap);
     } else {
       const thumb = sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(srcPath) || "";
       if (thumb) {
@@ -1877,11 +1427,6 @@
       "Replace this cut with the next best unused clip",
       () => editPlan([{ op: "swap", index: idx }], idx),
     ));
-    actRow.appendChild(makeCutBtn(
-      "✂ Split",
-      "Split this cut in half into two consecutive cuts",
-      () => editPlan([{ op: "split", index: idx, at_offset_s: Number(((Number(entry.out_duration_s) || 2) * 0.5).toFixed(3)) }], idx),
-    ));
     playerCol.appendChild(actRow);
 
     // Column 2: score component bars ("Why this won?")
@@ -1929,7 +1474,9 @@
     addMeta("Speed", `${Number(entry.speed_start ?? entry.speed ?? 1).toFixed(2)}× → ${Number(entry.speed_end ?? entry.speed ?? 1).toFixed(2)}×`);
     addMeta("Audio interest", `${Number(entry.audio_interest || 0).toFixed(2)}${isSpot ? " (Spotlight)" : ""}`);
     if (entry.luma_offset) addMeta("Luma nudge", `${Number(entry.luma_offset) >= 0 ? "+" : ""}${Number(entry.luma_offset).toFixed(3)}`);
-    if (entry.stabilize) addMeta("Stabilize", "deshake active");
+    if (entry.stabilize || (entry.stabilize_mode && entry.stabilize_mode !== "off")) {
+      addMeta("Stabilize", `HyperSmooth (${resolveEntryStabilizeMode(entry, currentPlan)})`);
+    }
 
     if (idx > 0) {
       const trRow = document.createElement("label");
@@ -1959,6 +1506,1110 @@
     if (!p) return "";
     const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
     return i >= 0 ? p.slice(i + 1) : p;
+  }
+
+  // -------- Rust Real-Time Dual-Deck Live Preview Engine --------
+  let liveSchedule = [];
+  let liveTitles = [];
+  let liveTotalDur = 0;
+  let liveSongStartOffset = 0;
+  let livePlaying = false;
+  let liveClockT = 0;
+  let liveLastFrameMs = 0;
+  let liveRafId = null;
+  let liveActiveCutIdx = -1;
+  let liveLoopCut = false;
+  let liveProxyMode = false;
+  let livePrefetchGen = 0;
+  let liveLastPrefetchIdx = -1;
+  let liveScrubbing = false;
+  let liveCurrentTitleKey = "";
+  const nativeFailedPaths = new Set();
+  /** @type {Map<string, {mode:string,fps:number,zoom:number,frames:Array<[number,number,number]>}>} */
+  const stabCurveCache = new Map();
+  /** @type {Set<string>} */
+  const stabCurvePending = new Set();
+
+  const liveDecks = [
+    { id: "a", el: els.liveDeckA, slotIdx: -1, mediaUrl: "", isProxy: false, pendingSeek: null, pendingPlay: false },
+    { id: "b", el: els.liveDeckB, slotIdx: -1, mediaUrl: "", isProxy: false, pendingSeek: null, pendingPlay: false },
+  ];
+  let liveActiveDeckIdx = 0;
+  let liveOutgoingCutIdx = -1;
+
+  function activeDeck() { return liveDecks[liveActiveDeckIdx]; }
+  function standbyDeck() { return liveDecks[1 - liveActiveDeckIdx]; }
+
+  function formatTimecode(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const rem = s - m * 60;
+    const whole = Math.floor(rem).toString().padStart(2, "0");
+    const tenth = Math.floor((rem - Math.floor(rem)) * 10);
+    return `${m}:${whole}.${tenth}`;
+  }
+
+  function updateLiveEnginePill(extra = "") {
+    if (!els.liveEnginePill) return;
+    const base = isRustEngine ? "⚡ Rust Live" : "Live Preview";
+    const modeTag = liveProxyMode ? "480p proxy" : "direct";
+    els.liveEnginePill.textContent = extra ? `${base} · ${extra}` : `${base} · ${modeTag}`;
+  }
+
+  function liveLookFilterCss() {
+    const lut = ((els.lut && els.lut.value) || (currentPlan && currentPlan.lut) || "").toLowerCase();
+    const theme = ((els.theme && els.theme.value) || (currentPlan && currentPlan.theme) || "").toLowerCase();
+    const key = lut && lut !== "none" ? lut : theme;
+    if (!key || lut === "none") return "";
+    if (key.includes("vibrant") || key.includes("tropical") || key.includes("summer")) {
+      return "contrast(1.06) saturate(1.22)";
+    }
+    if (key.includes("warm") || key.includes("golden") || key.includes("sunset")) {
+      return "sepia(0.14) saturate(1.16) contrast(1.04)";
+    }
+    if (key.includes("nostalg") || key.includes("vintage") || key.includes("film")) {
+      return "sepia(0.22) contrast(0.96) saturate(0.88)";
+    }
+    if (key.includes("moody") || key.includes("dark") || key.includes("teal")) {
+      return "contrast(1.14) saturate(0.84) brightness(0.95)";
+    }
+    if (key.includes("punch") || key.includes("action")) {
+      return "contrast(1.12) saturate(1.15)";
+    }
+    if (key.includes("cinematic") || key.includes("cinema")) {
+      return "contrast(1.08) saturate(0.94)";
+    }
+    return "";
+  }
+
+  function updateLiveStageAppearance() {
+    if (!els.liveStage) return;
+    const aspect = (els.aspect && els.aspect.value) || (currentPlan && currentPlan.aspect) || "16:9";
+    els.liveStage.classList.toggle("aspect-16-9", aspect === "16:9");
+    els.liveStage.classList.toggle("aspect-9-16", aspect === "9:16");
+    els.liveStage.classList.toggle("aspect-1-1", aspect === "1:1");
+    const portraitBg = (els.portraitBg && els.portraitBg.value) || (currentPlan && currentPlan.portrait_bg) || "blur";
+    els.liveStage.classList.toggle("cover-fill", aspect === "9:16" || aspect === "1:1");
+    if (els.liveBgBlur && portraitBg !== "blur") {
+      els.liveBgBlur.classList.add("hidden");
+    }
+  }
+
+  function resolveEntryStabilizeMode(entry, plan) {
+    if (!entry || entry.is_still) return "off";
+    const raw = entry.stabilize_mode != null
+      ? entry.stabilize_mode
+      : (entry.stabilize ? "quik" : (plan && plan.stabilize_mode ? plan.stabilize_mode : "off"));
+    const s = String(raw || "off").toLowerCase();
+    if (s === "gentle" || s === "quik" || s === "locked") return s;
+    if (raw === true || s === "true" || s === "on") return "quik";
+    return "off";
+  }
+
+  function buildLiveSchedule(plan) {
+    const entries = extractPlanEntries(plan);
+    const sourceByPath = new Map();
+    for (const s of sources) sourceByPath.set(s.path, s);
+
+    const schedule = [];
+    let cursor = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      const startS = Math.max(0, Number(e.start_s) || 0);
+      const speedStart = Math.max(0.25, Math.min(4.0, Number(e.speed_start ?? e.speed ?? 1) || 1));
+      const speedEnd = Math.max(0.25, Math.min(4.0, Number(e.speed_end ?? e.speed ?? speedStart) || speedStart));
+      const avgSpeed = (speedStart + speedEnd) * 0.5;
+      const rawSpan = Math.max(0.15, (Number(e.end_s) || (startS + 1.5)) - startS);
+      const outDur = Number(e.out_duration_s);
+      const dur = Number.isFinite(outDur) && outDur > 0.1 ? outDur : (rawSpan / avgSpeed);
+      const endS = Math.max(startS + 0.15, Number(e.end_s) || (startS + dur * avgSpeed));
+      const sourcePath = e.source || e.origin_still || "";
+      const displayPath = e.origin_still || e.source || "";
+      const ext = sourcePath.toLowerCase().split(".").pop() || "";
+      const isStill = Boolean(e.origin_still && !["mp4", "mov", "m4v", "webm"].includes(ext))
+        || ["heic", "heif", "jpg", "jpeg", "png"].includes(ext);
+      const srcMeta = sourceByPath.get(sourcePath) || sourceByPath.get(displayPath) || null;
+      const tr = e.transition_in && typeof e.transition_in === "object" ? e.transition_in : {};
+      const trKind = i === 0 ? "cut" : String(tr.kind || "cut");
+      const trDur = trKind === "cut" ? 0 : Math.min(dur * 0.45, Math.max(0.15, Number(tr.duration_s) || 0.35));
+
+      schedule.push({
+        idx: i,
+        entry: e,
+        tStart: cursor,
+        tEnd: cursor + dur,
+        dur,
+        startS,
+        endS,
+        speedStart,
+        speedEnd,
+        avgSpeed,
+        sourcePath,
+        displayPath,
+        name: basename(displayPath),
+        thumbUrl: e.thumb_url || sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(sourcePath) || "",
+        isStill,
+        isHdr: Boolean(srcMeta && srcMeta.is_hdr),
+        stabilizeMode: isStill ? "off" : resolveEntryStabilizeMode(e, plan),
+        srcW: Number(e.source_width || 0),
+        srcH: Number(e.source_height || 0),
+        transitionKind: trKind,
+        transitionDur: trDur,
+        fadeInS: Math.max(0, Number(e.fade_in_s) || 0),
+        fadeOutS: Math.max(0, Number(e.fade_out_s) || 0),
+        isDrop: e.section === "drop" || Boolean(e.drop_punch),
+        isSpotlight: Boolean(e.audio_spotlight) || Number(e.audio_interest || 0) >= 0.7,
+      });
+      cursor += dur;
+    }
+
+    const totalDur = cursor;
+    const titles = [];
+    const rawTitles = Array.isArray(plan && plan.titles) ? plan.titles : [];
+    for (const c of rawTitles) {
+      if (!c || !c.text) continue;
+      const kind = String(c.kind || "intro");
+      const d = Math.max(0.6, Number(c.duration_s) || 2.2);
+      let t0 = 0;
+      if (kind === "outro") {
+        t0 = Math.max(0, totalDur - d);
+      } else if (kind === "chapter") {
+        t0 = Math.max(0, Number(c.at_s ?? c.start_s ?? 0) || 0);
+      } else {
+        t0 = Math.max(0, Number(c.start_s ?? 0) || 0);
+      }
+      titles.push({
+        kind,
+        text: String(c.text || ""),
+        subtitle: String(c.subtitle || ""),
+        layout: String(c.layout || (kind === "chapter" ? "lower_third" : "center")),
+        tStart: t0,
+        tEnd: Math.min(totalDur, t0 + d),
+      });
+    }
+
+    return {
+      schedule,
+      titles,
+      totalDur,
+      songStartOffset: Math.max(0, Number((plan && plan.song_start_s) || 0)),
+    };
+  }
+
+  function curveKeyForSlot(slot) {
+    if (!slot || !slot.sourcePath || !slot.stabilizeMode || slot.stabilizeMode === "off") return "";
+    return `${slot.sourcePath}|${slot.startS.toFixed(2)}|${slot.endS.toFixed(2)}|${slot.stabilizeMode}`;
+  }
+
+  function ensureStabilizeCurve(slot) {
+    if (!isRustEngine || !slot || slot.isStill || !slot.stabilizeMode || slot.stabilizeMode === "off") {
+      return null;
+    }
+    const key = curveKeyForSlot(slot);
+    const hit = stabCurveCache.get(key);
+    if (hit) return hit;
+    if (stabCurvePending.has(key)) return null;
+    stabCurvePending.add(key);
+    const q = new URLSearchParams({
+      path: slot.sourcePath,
+      start: slot.startS.toFixed(3),
+      end: slot.endS.toFixed(3),
+      speed: slot.avgSpeed.toFixed(2),
+      stabilize: slot.stabilizeMode,
+    });
+    fetch(`/api/preview/stabilize-curve?${q.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((curve) => {
+        if (curve && Array.isArray(curve.frames)) {
+          stabCurveCache.set(key, curve);
+          // Re-apply immediately onto the live frame if we are still on this cut!
+          if (liveSchedule[liveActiveCutIdx] && curveKeyForSlot(liveSchedule[liveActiveCutIdx]) === key) {
+            renderLiveFrame(liveClockT, false);
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        stabCurvePending.delete(key);
+      });
+    return null;
+  }
+
+  function sampleStabilizeTransform(slot, srcElapsedSec, extraScale = 1.0) {
+    const curve = ensureStabilizeCurve(slot);
+    if (!curve || !curve.frames || !curve.frames.length) {
+      return extraScale > 1.0005 ? `scale(${extraScale.toFixed(4)})` : "none";
+    }
+    const fps = Number(curve.fps) || 25;
+    const fIdx = Math.max(0, srcElapsedSec * fps);
+    const i0 = Math.min(curve.frames.length - 1, Math.floor(fIdx));
+    const i1 = Math.min(curve.frames.length - 1, i0 + 1);
+    const frac = Math.max(0, Math.min(1, fIdx - i0));
+    const a = curve.frames[i0];
+    const b = curve.frames[i1];
+    const tx = a[0] + (b[0] - a[0]) * frac;
+    const ty = a[1] + (b[1] - a[1]) * frac;
+    const ang = a[2] + (b[2] - a[2]) * frac;
+    const zoom = (Number(curve.zoom) || 1.0) * extraScale;
+    return `scale(${zoom.toFixed(4)}) translate3d(${tx.toFixed(3)}%, ${ty.toFixed(3)}%, 0) rotate(${ang.toFixed(5)}rad)`;
+  }
+
+  function mediaSpecForSlot(slot, forceProxy = false) {
+    if (!slot || !slot.sourcePath) return { url: "", isProxy: false };
+    if (slot.isStill) {
+      const p = slot.displayPath || slot.sourcePath;
+      return {
+        url: isRustEngine ? `/api/preview/still?path=${encodeURIComponent(p)}` : (slot.thumbUrl || ""),
+        isProxy: false,
+      };
+    }
+    const stabMode = slot.stabilizeMode || "off";
+    // Keep instant zero-wait Direct Range streaming even when stabilization is ON!
+    // Rust's 2-pass HyperSmooth curve runs on the GPU at 60fps with ZERO video stalls.
+    // Baked 480p Rust segments are only used when Proxy mode is enabled or native decode fails.
+    const useProxy = Boolean(
+      isRustEngine && (
+        forceProxy
+        || liveProxyMode
+        || slot.isHdr
+        || nativeFailedPaths.has(slot.sourcePath)
+      ),
+    );
+    if (useProxy) {
+      const q = new URLSearchParams({
+        path: slot.sourcePath,
+        start: slot.startS.toFixed(3),
+        end: slot.endS.toFixed(3),
+        speed: slot.avgSpeed.toFixed(2),
+      });
+      if (stabMode !== "off") q.set("stabilize", stabMode);
+      return { url: `/api/preview/segment?${q.toString()}`, isProxy: true };
+    }
+    return { url: `/api/media/clip?path=${encodeURIComponent(slot.sourcePath)}`, isProxy: false };
+  }
+
+  function safePlayVideo(videoEl) {
+    if (!videoEl || !videoEl.src) return;
+    const p = videoEl.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {
+        // Autoplay fallback if browser blocks unmuted video playback.
+        if (!videoEl.muted) {
+          videoEl.muted = true;
+          videoEl.play().catch(() => {});
+        }
+      });
+    }
+  }
+
+  function loadSlotIntoDeck(deck, slot, localElapsedSec, shouldPlay, forceProxy = false) {
+    if (!deck || !deck.el || !slot || slot.isStill) return;
+    const { url, isProxy } = mediaSpecForSlot(slot, forceProxy);
+    if (!url) return;
+    const targetSrcOffset = Math.max(0, localElapsedSec * slot.avgSpeed);
+    const seekSec = isProxy ? targetSrcOffset : (slot.startS + targetSrcOffset);
+
+    deck.slotIdx = slot.idx;
+    deck.isProxy = isProxy;
+    deck.pendingSeek = seekSec;
+    deck.pendingPlay = shouldPlay;
+
+    if (deck.mediaUrl === url && deck.el.readyState >= 1) {
+      const clampedSeek = Number.isFinite(deck.el.duration) && deck.el.duration > 0.1
+        ? Math.min(seekSec, Math.max(0, deck.el.duration - 0.05))
+        : seekSec;
+      if (Math.abs((deck.el.currentTime || 0) - clampedSeek) > 0.12 && !deck.el.seeking) {
+        try { deck.el.currentTime = clampedSeek; } catch {}
+      }
+      try { deck.el.playbackRate = Math.max(0.25, Math.min(4.0, slot.speedStart)); } catch {}
+      if (shouldPlay && deck.el.paused) safePlayVideo(deck.el);
+      else if (!shouldPlay && !deck.el.paused) deck.el.pause();
+      return;
+    }
+
+    deck.mediaUrl = url;
+    deck.el.src = url;
+    deck.el.load();
+  }
+
+  function preloadNextCut(fromIdx) {
+    const nextIdx = fromIdx + 1;
+    if (nextIdx >= liveSchedule.length) return;
+    const nextSlot = liveSchedule[nextIdx];
+    if (!nextSlot) return;
+    if (nextSlot.isStill) {
+      const { url } = mediaSpecForSlot(nextSlot);
+      if (url) {
+        const pre = new Image();
+        pre.src = url;
+      }
+      return;
+    }
+    const sb = standbyDeck();
+    if (sb.slotIdx === nextIdx && sb.mediaUrl === mediaSpecForSlot(nextSlot).url) return;
+    sb.el.muted = true;
+    loadSlotIntoDeck(sb, nextSlot, 0, false);
+  }
+
+  function triggerRustPrefetchWindow(centerIdx) {
+    if (!isRustEngine || !liveSchedule.length) return;
+    const start = Math.max(0, centerIdx);
+    const proxyClips = [];
+    const curveClips = [];
+    for (let i = start; i < Math.min(liveSchedule.length, start + 8); i += 1) {
+      const s = liveSchedule[i];
+      if (!s || s.isStill || !s.sourcePath) continue;
+      const stabMode = s.stabilizeMode || "off";
+      const needsProxy = liveProxyMode || s.isHdr || nativeFailedPaths.has(s.sourcePath);
+      if (needsProxy && proxyClips.length < 4) {
+        proxyClips.push({
+          path: s.sourcePath,
+          start_s: s.startS,
+          end_s: s.endS,
+          speed: s.avgSpeed,
+          stabilize: stabMode,
+        });
+      } else if (!needsProxy && stabMode !== "off") {
+        curveClips.push({
+          path: s.sourcePath,
+          start_s: s.startS,
+          end_s: s.endS,
+          speed: s.avgSpeed,
+          stabilize: stabMode,
+        });
+      }
+    }
+
+    // Warm 8 upcoming Rust HyperSmooth GPU curves in parallel (zero video stall!).
+    if (curveClips.length) {
+      const gen = ++livePrefetchGen;
+      // Also kick off immediate JS fetch for active + next cut so they land in stabCurveCache right away.
+      if (liveSchedule[start]) ensureStabilizeCurve(liveSchedule[start]);
+      if (liveSchedule[start + 1]) ensureStabilizeCurve(liveSchedule[start + 1]);
+      fetch("/api/preview/prefetch-curves", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ generation: gen, clips: curveClips }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (!res) return;
+          if (res.queued > 0) updateLiveEnginePill(`Rust HyperSmooth (${res.cached}/${curveClips.length})`);
+          else updateLiveEnginePill("Rust HyperSmooth GPU");
+        })
+        .catch(() => {});
+    }
+
+    if (proxyClips.length) {
+      const gen = ++livePrefetchGen;
+      fetch("/api/preview/prefetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ generation: gen, clips: proxyClips }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (!res) return;
+          const anyStab = proxyClips.some((c) => c.stabilize && c.stabilize !== "off");
+          if (res.queued > 0) updateLiveEnginePill(anyStab ? `Rust HyperSmooth warming ${res.queued}` : `warming ${res.queued}`);
+          else updateLiveEnginePill(anyStab ? "Rust HyperSmooth ready" : "");
+        })
+        .catch(() => {});
+    }
+  }
+
+  function initLiveDecks() {
+    for (const deck of liveDecks) {
+      if (!deck.el) continue;
+      deck.el.addEventListener("loadedmetadata", () => {
+        if (deck.pendingSeek != null) {
+          const maxT = Number.isFinite(deck.el.duration) && deck.el.duration > 0.1
+            ? Math.max(0, deck.el.duration - 0.05)
+            : deck.pendingSeek;
+          try { deck.el.currentTime = Math.min(deck.pendingSeek, maxT); } catch {}
+        }
+        const slot = liveSchedule[deck.slotIdx];
+        if (slot) {
+          try { deck.el.playbackRate = Math.max(0.25, Math.min(4.0, slot.speedStart)); } catch {}
+        }
+        if (deck.pendingPlay && livePlaying && deck === activeDeck()) {
+          safePlayVideo(deck.el);
+        }
+      });
+      deck.el.addEventListener("waiting", () => {
+        if (deck === activeDeck() && livePlaying && els.liveBuffering) {
+          els.liveBuffering.classList.remove("hidden");
+        }
+      });
+      deck.el.addEventListener("canplay", () => {
+        if (deck === activeDeck() && els.liveBuffering) {
+          els.liveBuffering.classList.add("hidden");
+        }
+      });
+      deck.el.addEventListener("error", () => {
+        const slot = liveSchedule[deck.slotIdx];
+        if (!slot || deck.isProxy || !isRustEngine) return;
+        // Seamless automatic fallback to Rust hardware-transcoded 480p H.264 segment!
+        nativeFailedPaths.add(slot.sourcePath);
+        loadSlotIntoDeck(deck, slot, Math.max(0, liveClockT - slot.tStart), deck === activeDeck() && livePlaying, true);
+        triggerRustPrefetchWindow(slot.idx);
+      });
+    }
+    if (els.liveStill) {
+      els.liveStill.addEventListener("error", () => {
+        const slot = liveSchedule[liveActiveCutIdx];
+        if (slot && slot.thumbUrl && els.liveStill.src !== slot.thumbUrl) {
+          els.liveStill.src = slot.thumbUrl;
+        }
+      });
+    }
+  }
+
+  function findSlotIndexAtTime(t) {
+    if (!liveSchedule.length) return -1;
+    const clamped = Math.max(0, Math.min(liveTotalDur, t));
+    let lo = 0;
+    let hi = liveSchedule.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const s = liveSchedule[mid];
+      if (clamped < s.tStart) hi = mid - 1;
+      else if (clamped >= s.tEnd && mid < liveSchedule.length - 1) lo = mid + 1;
+      else return mid;
+    }
+    return Math.max(0, Math.min(liveSchedule.length - 1, lo));
+  }
+
+  function renderLiveScrubberSegments() {
+    if (!els.liveScrubberSegments) return;
+    els.liveScrubberSegments.replaceChildren();
+    if (!liveSchedule.length || liveTotalDur <= 0) return;
+    const frag = document.createDocumentFragment();
+    for (const slot of liveSchedule) {
+      const seg = document.createElement("div");
+      seg.className = "live-seg";
+      if (slot.isDrop) seg.classList.add("is-drop");
+      else if (slot.isSpotlight) seg.classList.add("is-spotlight");
+      if (slot.idx === inspectedEntryIdx) seg.classList.add("is-inspected");
+      if (slot.idx === liveActiveCutIdx) seg.classList.add("is-active");
+      seg.style.flexGrow = String(Math.max(0.2, slot.dur));
+      seg.dataset.index = String(slot.idx);
+      seg.title = `#${slot.idx + 1} · ${slot.name} (${slot.dur.toFixed(1)}s · ${slot.transitionKind})`;
+      frag.appendChild(seg);
+    }
+    els.liveScrubberSegments.appendChild(frag);
+  }
+
+  function updateQuickEditBar(idx) {
+    if (!els.liveQuickEdit) return;
+    const slot = liveSchedule[idx];
+    if (!slot) {
+      els.liveQuickEdit.classList.add("hidden");
+      return;
+    }
+    els.liveQuickEdit.classList.remove("hidden");
+    const e = slot.entry;
+    if (els.liveEditLabel) {
+      els.liveEditLabel.textContent = `#${idx + 1}/${liveSchedule.length} · ${slot.name}`;
+      els.liveEditLabel.title = `${slot.displayPath} (${slot.startS.toFixed(1)}s–${slot.endS.toFixed(1)}s)`;
+    }
+    if (els.liveEditWindow) {
+      els.liveEditWindow.textContent = `${slot.startS.toFixed(1)}s – ${slot.endS.toFixed(1)}s · ${slot.dur.toFixed(2)}s slot`;
+    }
+    const spd = Number(e.speed_start ?? e.speed ?? 1);
+    if (els.qeSpeed) {
+      els.qeSpeed.textContent = spd < 0.85 ? `🐢 ${spd.toFixed(2)}×` : (spd > 1.2 ? `⚡ ${spd.toFixed(1)}×` : "1× Speed");
+      els.qeSpeed.classList.toggle("active", Math.abs(spd - 1) > 0.05);
+    }
+    if (els.qeSpeedSeg) {
+      for (const btn of els.qeSpeedSeg.querySelectorAll(".seg-btn")) {
+        const val = Number(btn.dataset.speed);
+        btn.disabled = slot.isStill;
+        btn.classList.toggle("active", Math.abs(spd - val) < 0.08);
+      }
+    }
+    if (els.qeTransition) {
+      els.qeTransition.disabled = idx === 0;
+      els.qeTransition.value = slot.transitionKind || "cut";
+    }
+    if (els.qeTransitionSeg) {
+      const curTr = slot.transitionKind || "cut";
+      for (const btn of els.qeTransitionSeg.querySelectorAll(".seg-btn")) {
+        btn.disabled = idx === 0;
+        btn.classList.toggle("active", btn.dataset.tr === curTr);
+      }
+    }
+    if (els.qeSpotlight) {
+      const isSpot = Boolean(e.audio_spotlight);
+      els.qeSpotlight.classList.toggle("active", isSpot);
+    }
+    const sm = slot.stabilizeMode || "off";
+    if (els.qeStabilize) {
+      els.qeStabilize.disabled = slot.isStill;
+      els.qeStabilize.classList.toggle("active", sm !== "off");
+      els.qeStabilize.textContent = sm === "off"
+        ? "🎥 Stab: Off"
+        : (sm === "locked" ? "🎥 Locked" : (sm === "gentle" ? "🎥 Gentle" : "🎥 Quik"));
+    }
+    if (els.qeStabSeg) {
+      for (const btn of els.qeStabSeg.querySelectorAll(".seg-btn")) {
+        btn.disabled = slot.isStill;
+        btn.classList.toggle("active", btn.dataset.stab === sm);
+      }
+    }
+    if (els.qePin) {
+      els.qePin.classList.toggle("active", Boolean(e.pinned));
+    }
+    if (els.qeMoveLeft) els.qeMoveLeft.disabled = idx <= 0;
+    if (els.qeMoveRight) els.qeMoveRight.disabled = idx >= liveSchedule.length - 1;
+    if (els.qeSlipBack) els.qeSlipBack.disabled = slot.isStill;
+    if (els.qeSlipFwd) els.qeSlipFwd.disabled = slot.isStill;
+    if (els.qeSlipBackLg) els.qeSlipBackLg.disabled = slot.isStill;
+    if (els.qeSlipFwdLg) els.qeSlipFwdLg.disabled = slot.isStill;
+
+    if (els.liveScoreBars) {
+      els.liveScoreBars.replaceChildren();
+      const comps = e.components && typeof e.components === "object" ? e.components : {};
+      const pairs = Object.entries(comps)
+        .sort((a, b) => Math.abs(Number(b[1])) - Math.abs(Number(a[1])))
+        .slice(0, 4);
+      if (pairs.length) {
+        const heading = document.createElement("div");
+        heading.className = "editor-score-title";
+        heading.textContent = `Why this shot won · ★ ${Number(e.score || 0).toFixed(1)}`;
+        els.liveScoreBars.appendChild(heading);
+        const maxAbs = Math.max(1.0, ...pairs.map(([, v]) => Math.abs(Number(v) || 0)));
+        for (const [k, rawVal] of pairs) {
+          const val = Number(rawVal) || 0;
+          const row = document.createElement("div");
+          row.className = "inspector-bar-row";
+          const lbl = document.createElement("span");
+          lbl.textContent = k;
+          const track = document.createElement("div");
+          track.className = "inspector-bar-track";
+          const fill = document.createElement("div");
+          fill.className = `inspector-bar-fill${val < 0 ? " neg" : ""}`;
+          fill.style.width = `${Math.min(100, (Math.abs(val) / maxAbs) * 100).toFixed(1)}%`;
+          track.appendChild(fill);
+          const num = document.createElement("span");
+          num.textContent = `${val >= 0 ? "+" : ""}${val.toFixed(1)}`;
+          row.append(lbl, track, num);
+          els.liveScoreBars.appendChild(row);
+        }
+      }
+    }
+  }
+
+  function applyLiveAudioMix(slot) {
+    const mode = (els.audioMix && els.audioMix.value) || (currentPlan && currentPlan.audio_mix) || "ducked";
+    const act = activeDeck();
+    const sb = standbyDeck();
+    if (sb && sb.el) sb.el.muted = true;
+
+    let songVol = 0.92;
+    let clipVol = 0.0;
+    let clipMuted = true;
+
+    if (mode === "music_only") {
+      songVol = 1.0;
+      clipMuted = true;
+    } else if (mode === "clip_only") {
+      songVol = 0.0;
+      clipMuted = false;
+      clipVol = 1.0;
+    } else {
+      // ducked (default): smoothly dip song when Spotlight or high audio interest
+      if (slot && slot.isSpotlight) {
+        songVol = 0.30;
+        clipVol = 0.95;
+        clipMuted = false;
+      } else {
+        songVol = 0.90;
+        clipVol = 0.28;
+        clipMuted = false;
+      }
+    }
+
+    if (els.songAudio) {
+      const cur = Number(els.songAudio.volume);
+      const next = Number.isFinite(cur) ? cur + (songVol - cur) * 0.22 : songVol;
+      try { els.songAudio.volume = Math.max(0, Math.min(1, next)); } catch {}
+    }
+    if (act && act.el && !slot.isStill) {
+      act.el.muted = clipMuted || !livePlaying;
+      try { act.el.volume = clipVol; } catch {}
+    }
+  }
+
+  function renderLiveTitleOverlay(t) {
+    if (!els.liveTitleOverlay) return;
+    let activeTitle = null;
+    for (const card of liveTitles) {
+      if (t >= card.tStart && t <= card.tEnd) {
+        activeTitle = card;
+        break;
+      }
+    }
+    if (!activeTitle) {
+      if (liveCurrentTitleKey !== "") {
+        liveCurrentTitleKey = "";
+        els.liveTitleOverlay.classList.add("hidden");
+      }
+      return;
+    }
+    const key = `${activeTitle.kind}|${activeTitle.text}|${activeTitle.subtitle}|${activeTitle.layout}`;
+    if (key !== liveCurrentTitleKey) {
+      liveCurrentTitleKey = key;
+      els.liveTitleOverlay.classList.remove("hidden", "layout-center", "layout-lower_third");
+      els.liveTitleOverlay.classList.add(`layout-${activeTitle.layout}`);
+      if (els.liveTitleMain) els.liveTitleMain.textContent = activeTitle.text;
+      if (els.liveTitleSub) {
+        els.liveTitleSub.textContent = activeTitle.subtitle || "";
+        els.liveTitleSub.style.display = activeTitle.subtitle ? "" : "none";
+      }
+    }
+    // Smooth 0.25s fade in & out at edges of the title card.
+    const fadeEdge = 0.25;
+    const inF = Math.min(1, (t - activeTitle.tStart) / fadeEdge);
+    const outF = Math.min(1, (activeTitle.tEnd - t) / fadeEdge);
+    els.liveTitleOverlay.style.opacity = Math.max(0, Math.min(inF, outF)).toFixed(3);
+  }
+
+  function renderLiveFrame(t, forceSeek = false) {
+    if (!liveSchedule.length) return;
+    const clampedT = Math.max(0, Math.min(liveTotalDur, t));
+    const idx = findSlotIndexAtTime(clampedT);
+    const slot = liveSchedule[idx];
+    if (!slot) return;
+
+    const localT = Math.max(0, clampedT - slot.tStart);
+    const progress = slot.dur > 0 ? Math.max(0, Math.min(1, localT / slot.dur)) : 0;
+    const cutChanged = idx !== liveActiveCutIdx;
+
+    if (cutChanged) {
+      liveOutgoingCutIdx = liveActiveCutIdx;
+      const sb = standbyDeck();
+      const sbHasTarget = !slot.isStill && sb.slotIdx === idx && sb.mediaUrl === mediaSpecForSlot(slot).url;
+      if (sbHasTarget) {
+        liveActiveDeckIdx = 1 - liveActiveDeckIdx;
+      }
+      liveActiveCutIdx = idx;
+
+      if (!slot.isStill) {
+        if (els.liveStill) els.liveStill.classList.add("hidden");
+        loadSlotIntoDeck(activeDeck(), slot, localT, livePlaying);
+      } else {
+        // Still photo: pause both decks and display cached high-res still with Ken Burns.
+        for (const d of liveDecks) {
+          if (d.el && !d.el.paused) d.el.pause();
+          if (d.el) d.el.style.opacity = "0";
+        }
+        if (els.liveStill) {
+          const { url } = mediaSpecForSlot(slot);
+          if (url && els.liveStill.src !== url) els.liveStill.src = url;
+          els.liveStill.classList.remove("hidden");
+          els.liveStill.style.opacity = "1";
+        }
+        if (els.liveBuffering) els.liveBuffering.classList.add("hidden");
+      }
+
+      // Portrait blurred backdrop when vertical clip plays inside 16:9 stage.
+      if (els.liveBgBlur) {
+        const aspect = (els.aspect && els.aspect.value) || (currentPlan && currentPlan.aspect) || "16:9";
+        const portraitBg = (els.portraitBg && els.portraitBg.value) || (currentPlan && currentPlan.portrait_bg) || "blur";
+        const isPortraitClip = slot.srcH > slot.srcW && slot.srcW > 0;
+        if (aspect === "16:9" && portraitBg === "blur" && isPortraitClip && slot.thumbUrl) {
+          els.liveBgBlur.src = slot.thumbUrl;
+          els.liveBgBlur.classList.remove("hidden");
+        } else {
+          els.liveBgBlur.classList.add("hidden");
+        }
+      }
+
+      // Preload next cut in standby deck + trigger Rust sliding-window prefetch!
+      if (slot.transitionDur <= 0.05) {
+        preloadNextCut(idx);
+      }
+      if (idx !== liveLastPrefetchIdx) {
+        liveLastPrefetchIdx = idx;
+        triggerRustPrefetchWindow(idx);
+      }
+
+      // Update HUD pill, quick-edit bar, scrubber & plan timeline tile highlights.
+      if (els.liveCutPill) {
+        const spdTxt = Math.abs(slot.avgSpeed - 1) > 0.05 ? ` · ${slot.avgSpeed.toFixed(2)}×` : "";
+        const trTxt = slot.transitionKind !== "cut" ? ` · ${slot.transitionKind}` : "";
+        const stabTxt = slot.stabilizeMode && slot.stabilizeMode !== "off" ? ` · 🎥 ${slot.stabilizeMode}` : "";
+        els.liveCutPill.textContent = `#${idx + 1}/${liveSchedule.length} · ${slot.name}${spdTxt}${trTxt}${stabTxt}`;
+      }
+      updateQuickEditBar(idx);
+      if (els.liveScrubberSegments) {
+        for (const seg of els.liveScrubberSegments.children) {
+          seg.classList.toggle("is-active", Number(seg.dataset.index) === idx);
+        }
+      }
+      if (els.planTimeline) {
+        for (const tile of els.planTimeline.children) {
+          const isMatch = Number(tile.dataset.index) === idx;
+          tile.classList.toggle("is-playing", isMatch);
+          if (isMatch && livePlaying && typeof tile.scrollIntoView === "function") {
+            tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+          }
+        }
+      }
+    }
+
+    // Active playback sync & dynamic speed ramp interpolation.
+    const act = activeDeck();
+    const sb = standbyDeck();
+    const baseFilter = liveLookFilterCss();
+    const curSpeed = Math.max(0.25, Math.min(4.0, slot.speedStart + (slot.speedEnd - slot.speedStart) * progress));
+
+    if (!slot.isStill && act && act.el) {
+      const avgUntilNow = (slot.speedStart + curSpeed) * 0.5;
+      const expectedLocal = localT * avgUntilNow;
+      const expectedVideoT = act.isProxy ? expectedLocal : (slot.startS + expectedLocal);
+      if (act.el.readyState >= 1 && !act.el.seeking) {
+        const drift = Math.abs((act.el.currentTime || 0) - expectedVideoT);
+        if (forceSeek || (!livePlaying && drift > 0.06) || (livePlaying && drift > 0.32)) {
+          const maxT = Number.isFinite(act.el.duration) && act.el.duration > 0.1
+            ? Math.max(0, act.el.duration - 0.05)
+            : expectedVideoT;
+          try { act.el.currentTime = Math.min(expectedVideoT, maxT); } catch {}
+        }
+        try {
+          if (Math.abs((act.el.playbackRate || 1) - curSpeed) > 0.04) {
+            act.el.playbackRate = curSpeed;
+          }
+        } catch {}
+      }
+      if (livePlaying && act.el.paused && act.el.readyState >= 2) {
+        safePlayVideo(act.el);
+      } else if (!livePlaying && !act.el.paused) {
+        act.el.pause();
+      }
+    }
+
+    // Transitions (crossfade, whip, fadeblack) & Rust GPU HyperSmooth / Drop-punch / Ken Burns!
+    const useGpuStab = Boolean(
+      !slot.isStill && act && !act.isProxy && slot.stabilizeMode && slot.stabilizeMode !== "off",
+    );
+    const srcElapsedForStab = localT * ((slot.speedStart + curSpeed) * 0.5);
+    const inTransition = idx > 0
+      && slot.transitionKind !== "cut"
+      && slot.transitionDur > 0.02
+      && localT < slot.transitionDur
+      && liveOutgoingCutIdx === idx - 1;
+
+    let blackAlpha = 0;
+    if (inTransition) {
+      const p = Math.max(0, Math.min(1, localT / slot.transitionDur));
+      const incomingEl = slot.isStill ? els.liveStill : (act && act.el);
+      const outgoingEl = sb && sb.el;
+      const inStabXform = useGpuStab ? sampleStabilizeTransform(slot, srcElapsedForStab, 1.0) : "none";
+      if (slot.transitionKind === "crossfade") {
+        if (outgoingEl) {
+          outgoingEl.style.opacity = (1 - p).toFixed(3);
+          outgoingEl.style.filter = baseFilter;
+          outgoingEl.style.zIndex = "2";
+        }
+        if (incomingEl) {
+          incomingEl.style.opacity = p.toFixed(3);
+          incomingEl.style.transform = inStabXform;
+          incomingEl.style.filter = baseFilter;
+          incomingEl.style.zIndex = "3";
+        }
+      } else if (slot.transitionKind === "whip") {
+        const blurPx = (Math.sin(p * Math.PI) * 5.5).toFixed(1);
+        const f = baseFilter ? `${baseFilter} blur(${blurPx}px)` : `blur(${blurPx}px)`;
+        if (outgoingEl) {
+          outgoingEl.style.opacity = (1 - p * 0.35).toFixed(3);
+          outgoingEl.style.transform = `translateX(${(-p * 100).toFixed(2)}%)`;
+          outgoingEl.style.filter = f;
+          outgoingEl.style.zIndex = "2";
+        }
+        if (incomingEl) {
+          incomingEl.style.opacity = "1";
+          const whipShift = `translateX(${((1 - p) * 100).toFixed(2)}%)`;
+          incomingEl.style.transform = inStabXform !== "none" ? `${whipShift} ${inStabXform}` : whipShift;
+          incomingEl.style.filter = f;
+          incomingEl.style.zIndex = "3";
+        }
+      } else if (slot.transitionKind === "fadeblack") {
+        if (p < 0.5) {
+          blackAlpha = p * 2;
+          if (outgoingEl) { outgoingEl.style.opacity = "1"; outgoingEl.style.zIndex = "3"; }
+          if (incomingEl) { incomingEl.style.opacity = "0"; incomingEl.style.zIndex = "2"; }
+        } else {
+          blackAlpha = (1 - p) * 2;
+          if (outgoingEl) { outgoingEl.style.opacity = "0"; outgoingEl.style.zIndex = "2"; }
+          if (incomingEl) { incomingEl.style.opacity = "1"; incomingEl.style.transform = inStabXform; incomingEl.style.zIndex = "3"; }
+        }
+      }
+    } else {
+      // Transition complete: preload next cut into standby deck now.
+      if (sb && sb.el) {
+        sb.el.style.opacity = "0";
+        sb.el.style.transform = "none";
+        sb.el.style.filter = "";
+        sb.el.style.zIndex = "2";
+        if (!sb.el.paused) sb.el.pause();
+      }
+      if (slot.transitionDur > 0.05 && sb && sb.slotIdx !== idx + 1) {
+        preloadNextCut(idx);
+      }
+
+      // Drop-punch micro-zoom, still Ken Burns, or 60fps Rust GPU HyperSmooth!
+      let extraScale = 1.0;
+      if (slot.isStill) {
+        extraScale = 1.0 + 0.075 * progress;
+      } else if (slot.isDrop && localT < 0.35 && (els.dropPunch && els.dropPunch.checked)) {
+        extraScale = 1.0 + 0.045 * (1 - localT / 0.35);
+      }
+      const xform = useGpuStab
+        ? sampleStabilizeTransform(slot, srcElapsedForStab, extraScale)
+        : (extraScale > 1.0005 ? `scale(${extraScale.toFixed(4)})` : "none");
+      const visEl = slot.isStill ? els.liveStill : (act && act.el);
+      if (visEl) {
+        visEl.style.opacity = "1";
+        visEl.style.transform = xform;
+        visEl.style.filter = baseFilter;
+        visEl.style.zIndex = "3";
+      }
+    }
+
+    // Opening / closing fade-to-black.
+    if (idx === 0 && slot.fadeInS > 0 && localT < slot.fadeInS) {
+      blackAlpha = Math.max(blackAlpha, 1 - localT / slot.fadeInS);
+    }
+    if (idx === liveSchedule.length - 1 && slot.fadeOutS > 0 && (slot.dur - localT) < slot.fadeOutS) {
+      blackAlpha = Math.max(blackAlpha, 1 - (slot.dur - localT) / slot.fadeOutS);
+    }
+    if (els.liveBlackVeil) {
+      els.liveBlackVeil.style.opacity = Math.max(0, Math.min(1, blackAlpha)).toFixed(3);
+    }
+
+    applyLiveAudioMix(slot);
+    renderLiveTitleOverlay(clampedT);
+
+    // Scrubber playhead & timecode readout.
+    if (els.liveTimecode) {
+      els.liveTimecode.textContent = `${formatTimecode(clampedT)} / ${formatTimecode(liveTotalDur)}`;
+    }
+    if (els.liveScrubberPlayhead && liveTotalDur > 0) {
+      const pct = Math.max(0, Math.min(100, (clampedT / liveTotalDur) * 100));
+      els.liveScrubberPlayhead.style.left = `${pct.toFixed(3)}%`;
+      if (els.liveScrubber) els.liveScrubber.setAttribute("aria-valuenow", String(Math.round(pct)));
+    }
+  }
+
+  function liveTick(nowMs) {
+    if (!livePlaying) {
+      liveRafId = null;
+      return;
+    }
+    const useAudioClock = Boolean(
+      currentSongPath && els.songAudio && els.songAudio.src && !els.songAudio.paused && !els.songAudio.ended,
+    );
+    if (useAudioClock) {
+      liveClockT = Math.max(0, els.songAudio.currentTime - liveSongStartOffset);
+    } else if (liveLastFrameMs > 0) {
+      const dt = Math.min(0.1, Math.max(0, (nowMs - liveLastFrameMs) / 1000));
+      liveClockT += dt;
+    }
+    liveLastFrameMs = nowMs;
+
+    if (liveLoopCut && liveActiveCutIdx >= 0 && liveSchedule[liveActiveCutIdx]) {
+      const curSlot = liveSchedule[liveActiveCutIdx];
+      if (liveClockT >= curSlot.tEnd - 0.03) {
+        seekLivePreview(curSlot.tStart, { keepPlaying: true });
+      }
+    } else if (liveClockT >= liveTotalDur) {
+      liveClockT = liveTotalDur;
+      renderLiveFrame(liveClockT, false);
+      pauseLivePreview();
+      return;
+    }
+
+    renderLiveFrame(liveClockT, false);
+    liveRafId = requestAnimationFrame(liveTick);
+  }
+
+  function updateLivePlayButton() {
+    if (!els.livePlayBtn) return;
+    els.livePlayBtn.textContent = livePlaying ? "⏸ Pause" : "▶ Play";
+  }
+
+  function playLivePreview() {
+    if (!liveSchedule.length) return;
+    if (liveClockT >= liveTotalDur - 0.05) {
+      liveClockT = 0;
+    }
+    livePlaying = true;
+    liveLastFrameMs = performance.now();
+    updateLivePlayButton();
+    if (currentSongPath && els.songAudio && els.songAudio.src) {
+      const targetAudioT = liveSongStartOffset + liveClockT;
+      try {
+        if (Math.abs((els.songAudio.currentTime || 0) - targetAudioT) > 0.15) {
+          els.songAudio.currentTime = targetAudioT;
+        }
+      } catch {}
+      els.songAudio.play().catch(() => {});
+    }
+    renderLiveFrame(liveClockT, true);
+    if (!liveRafId) liveRafId = requestAnimationFrame(liveTick);
+  }
+
+  function pauseLivePreview() {
+    livePlaying = false;
+    liveLastFrameMs = 0;
+    if (liveRafId) {
+      cancelAnimationFrame(liveRafId);
+      liveRafId = null;
+    }
+    if (els.songAudio && !els.songAudio.paused) {
+      els.songAudio.pause();
+    }
+    for (const d of liveDecks) {
+      if (d.el && !d.el.paused) d.el.pause();
+    }
+    if (els.liveBuffering) els.liveBuffering.classList.add("hidden");
+    updateLivePlayButton();
+  }
+
+  function toggleLivePlayback() {
+    if (livePlaying) pauseLivePreview();
+    else playLivePreview();
+  }
+
+  function seekLivePreview(targetT, { keepPlaying = livePlaying } = {}) {
+    if (!liveSchedule.length) return;
+    liveClockT = Math.max(0, Math.min(liveTotalDur, targetT));
+    if (currentSongPath && els.songAudio && els.songAudio.src) {
+      try {
+        els.songAudio.currentTime = liveSongStartOffset + liveClockT;
+        updateSparklinePlayhead();
+      } catch {}
+    }
+    // Force clean re-evaluation of the target cut.
+    liveActiveCutIdx = -1;
+    liveOutgoingCutIdx = -1;
+    renderLiveFrame(liveClockT, true);
+    if (keepPlaying) {
+      if (!livePlaying) playLivePreview();
+    }
+  }
+
+  function jumpLivePreviewToCut(idx, { preservePlay = false, autoPlay = false, preRollS = 0 } = {}) {
+    if (!liveSchedule.length) return;
+    const clamped = Math.max(0, Math.min(liveSchedule.length - 1, idx));
+    const slot = liveSchedule[clamped];
+    if (!slot) return;
+    const targetT = Math.max(0, slot.tStart - preRollS);
+    seekLivePreview(targetT, { keepPlaying: autoPlay || (preservePlay && livePlaying) });
+  }
+
+  function focusAndPlayLivePreview(cutIdx = null) {
+    if (!els.livePreviewShell || !liveSchedule.length) return;
+    els.livePreviewShell.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (cutIdx != null) {
+      jumpLivePreviewToCut(cutIdx, { autoPlay: true });
+    } else {
+      playLivePreview();
+    }
+  }
+
+  function teardownLivePreview() {
+    pauseLivePreview();
+    liveSchedule = [];
+    liveTitles = [];
+    liveTotalDur = 0;
+    liveClockT = 0;
+    liveActiveCutIdx = -1;
+    liveOutgoingCutIdx = -1;
+    liveCurrentTitleKey = "";
+    for (const d of liveDecks) {
+      d.slotIdx = -1;
+      d.mediaUrl = "";
+      if (d.el) {
+        d.el.removeAttribute("src");
+        d.el.style.opacity = "0";
+      }
+    }
+    if (els.livePreviewShell) els.livePreviewShell.classList.add("hidden");
+  }
+
+  function syncLivePreviewWithPlan(plan, editContext = null) {
+    if (!els.livePreviewShell) return;
+    const built = buildLiveSchedule(plan);
+    liveSchedule = built.schedule;
+    liveTitles = built.titles;
+    liveTotalDur = built.totalDur;
+    liveSongStartOffset = built.songStartOffset;
+    liveCurrentTitleKey = "";
+    liveLastPrefetchIdx = -1;
+
+    if (!liveSchedule.length) {
+      teardownLivePreview();
+      return;
+    }
+
+    els.livePreviewShell.classList.remove("hidden");
+    updateLiveStageAppearance();
+    if (els.liveStabMode) {
+      const planStab = (plan && plan.stabilize_mode)
+        || (liveSchedule.length && liveSchedule.every((s) => s.isStill || s.stabilizeMode !== "off")
+          ? (liveSchedule.find((s) => !s.isStill)?.stabilizeMode || "off")
+          : "off");
+      els.liveStabMode.value = ["off", "gentle", "quik", "locked"].includes(planStab) ? planStab : "off";
+    }
+    const anyStabInPlan = liveSchedule.some((s) => s.stabilizeMode && s.stabilizeMode !== "off");
+    updateLiveEnginePill(anyStabInPlan ? "HyperSmooth" : "");
+    renderLiveScrubberSegments();
+
+    // Clear stale deck slot bindings so modified start_s/end_s/speed/source always reloads cleanly.
+    liveActiveCutIdx = -1;
+    liveOutgoingCutIdx = -1;
+    for (const d of liveDecks) {
+      d.slotIdx = -1;
+    }
+
+    const autoPreview = Boolean(!els.liveAutoPreview || els.liveAutoPreview.checked);
+    if (editContext && Array.isArray(editContext.ops) && editContext.ops.length) {
+      const firstOp = editContext.ops[0] || {};
+      const opKind = String(firstOp.op || "");
+      const focusIdx = Number.isInteger(editContext.focusIdx)
+        ? Math.max(0, Math.min(liveSchedule.length - 1, editContext.focusIdx))
+        : Math.max(0, Math.min(liveSchedule.length - 1, inspectedEntryIdx ?? 0));
+
+      if (opKind === "set_titles") {
+        seekLivePreview(0, { keepPlaying: autoPreview });
+      } else if (opKind === "set_transition") {
+        // Pre-roll 0.55s before the cut so the user immediately watches the new transition!
+        jumpLivePreviewToCut(focusIdx, { autoPlay: autoPreview, preRollS: 0.55 });
+      } else {
+        jumpLivePreviewToCut(focusIdx, { autoPlay: autoPreview });
+      }
+    } else {
+      const clampedT = Math.max(0, Math.min(liveTotalDur, liveClockT));
+      liveClockT = clampedT;
+      renderLiveFrame(liveClockT, true);
+    }
+  }
+
+  function activeEditCutIndex() {
+    if (liveActiveCutIdx >= 0 && liveActiveCutIdx < liveSchedule.length) return liveActiveCutIdx;
+    if (inspectedEntryIdx != null && inspectedEntryIdx < liveSchedule.length) return inspectedEntryIdx;
+    return liveSchedule.length ? 0 : -1;
+  }
+
+  function scrubLiveFromClientX(clientX) {
+    if (!els.liveScrubber || liveTotalDur <= 0) return;
+    const rect = els.liveScrubber.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    seekLivePreview(frac * liveTotalDur, { keepPlaying: livePlaying });
   }
 
   // -------- Preferences (favorite / ban) --------
@@ -2400,8 +3051,8 @@
         tick.setAttribute("x2", x.toFixed(2));
         tick.setAttribute("y1", idx === inspectedEntryIdx ? "0" : String(h - 7));
         tick.setAttribute("y2", String(h));
-        tick.setAttribute("stroke", idx === inspectedEntryIdx ? "#ffffff" : "rgba(255,255,255,0.45)");
-        tick.setAttribute("stroke-width", idx === inspectedEntryIdx ? "1.6" : "0.9");
+        tick.setAttribute("stroke", idx === inspectedEntryIdx ? "#0071e3" : "rgba(15,23,42,0.22)");
+        tick.setAttribute("stroke-width", idx === inspectedEntryIdx ? "1.8" : "0.9");
         tick.setAttribute("class", "sparkline-cut");
         els.songSparkline.appendChild(tick);
       });
@@ -2450,8 +3101,8 @@
     playhead.setAttribute("x2", "0");
     playhead.setAttribute("y1", "0");
     playhead.setAttribute("y2", String(h));
-    playhead.setAttribute("stroke", "#ffffff");
-    playhead.setAttribute("stroke-width", "1.4");
+    playhead.setAttribute("stroke", "#111827");
+    playhead.setAttribute("stroke-width", "1.6");
     playhead.setAttribute("opacity", "0");
     els.songSparkline.appendChild(playhead);
     updateSparklinePlayhead();
@@ -2569,7 +3220,7 @@
   }
 
   function showShortcutsHelp() {
-    toast("Shortcuts: ←/→ navigate · Space play/pause · F favorite · X exclude · Drag cuts to reorder");
+    toast("Shortcuts: Space play/pause live · [ / ] prev/next cut · J / L slip ±0.5s · ⌘Z undo · F fav · X exclude");
   }
 
   async function setSong(path) {
@@ -2674,35 +3325,260 @@
   if (els.generatePlanBtn) els.generatePlanBtn.addEventListener("click", generatePlan);
   els.render.addEventListener("click", () => startRender(false));
   els.renderPreviewBtn.addEventListener("click", renderPreview);
-  if (els.planPreviewBtn) els.planPreviewBtn.addEventListener("click", () => renderCurrentPlan(true));
+  if (els.planPreviewBtn) {
+    els.planPreviewBtn.addEventListener("click", () => focusAndPlayLivePreview(null));
+  }
+  if (els.planExportPreviewBtn) {
+    els.planExportPreviewBtn.addEventListener("click", () => renderCurrentPlan(true));
+  }
   if (els.planRenderBtn) els.planRenderBtn.addEventListener("click", () => renderCurrentPlan(false));
+
+  // Real-time Live Preview transport, scrubber & quick-edit bar wiring
+  initLiveDecks();
+  if (els.livePlayBtn) els.livePlayBtn.addEventListener("click", toggleLivePlayback);
+  if (els.livePrevBtn) {
+    els.livePrevBtn.addEventListener("click", () => {
+      const cur = activeEditCutIndex();
+      jumpLivePreviewToCut(Math.max(0, cur - 1), { preservePlay: true });
+    });
+  }
+  if (els.liveNextBtn) {
+    els.liveNextBtn.addEventListener("click", () => {
+      const cur = activeEditCutIndex();
+      jumpLivePreviewToCut(Math.min(liveSchedule.length - 1, cur + 1), { preservePlay: true });
+    });
+  }
+  if (els.liveLoopBtn) {
+    els.liveLoopBtn.addEventListener("click", () => {
+      liveLoopCut = !liveLoopCut;
+      els.liveLoopBtn.classList.toggle("active", liveLoopCut);
+      els.liveLoopBtn.setAttribute("aria-pressed", String(liveLoopCut));
+    });
+  }
+  if (els.liveProxyMode) {
+    els.liveProxyMode.addEventListener("change", () => {
+      liveProxyMode = Boolean(els.liveProxyMode.checked);
+      updateLiveEnginePill();
+      liveActiveCutIdx = -1;
+      liveLastPrefetchIdx = -1;
+      for (const d of liveDecks) { d.slotIdx = -1; d.mediaUrl = ""; }
+      if (liveSchedule.length) {
+        renderLiveFrame(liveClockT, true);
+        triggerRustPrefetchWindow(Math.max(0, activeEditCutIndex()));
+      }
+    });
+  }
+  if (els.liveScrubber) {
+    els.liveScrubber.addEventListener("pointerdown", (e) => {
+      liveScrubbing = true;
+      if (typeof els.liveScrubber.setPointerCapture === "function") {
+        try { els.liveScrubber.setPointerCapture(e.pointerId); } catch {}
+      }
+      scrubLiveFromClientX(e.clientX);
+    });
+    els.liveScrubber.addEventListener("pointermove", (e) => {
+      if (!liveScrubbing) return;
+      scrubLiveFromClientX(e.clientX);
+    });
+    const endScrub = () => { liveScrubbing = false; };
+    els.liveScrubber.addEventListener("pointerup", endScrub);
+    els.liveScrubber.addEventListener("pointercancel", endScrub);
+    els.liveScrubber.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        seekLivePreview(liveClockT + 2.0, { keepPlaying: livePlaying });
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekLivePreview(liveClockT - 2.0, { keepPlaying: livePlaying });
+      }
+    });
+  }
+
+  // Quick-edit studio panel right beside the live monitor (updates playback in real time!)
+  if (els.qeSlipBackLg) {
+    els.qeSlipBackLg.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "slip", index: idx, delta_s: -1.0 }], idx);
+    });
+  }
+  if (els.qeSlipBack) {
+    els.qeSlipBack.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "slip", index: idx, delta_s: -0.5 }], idx);
+    });
+  }
+  if (els.qeSlipFwd) {
+    els.qeSlipFwd.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "slip", index: idx, delta_s: 0.5 }], idx);
+    });
+  }
+  if (els.qeSlipFwdLg) {
+    els.qeSlipFwdLg.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "slip", index: idx, delta_s: 1.0 }], idx);
+    });
+  }
+  if (els.qeTrimShortLg) {
+    els.qeTrimShortLg.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "trim", index: idx, delta_s: -0.5 }], idx);
+    });
+  }
+  if (els.qeTrimShort) {
+    els.qeTrimShort.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "trim", index: idx, delta_s: -0.25 }], idx);
+    });
+  }
+  if (els.qeTrimLong) {
+    els.qeTrimLong.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "trim", index: idx, delta_s: 0.25 }], idx);
+    });
+  }
+  if (els.qeTrimLongLg) {
+    els.qeTrimLongLg.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "trim", index: idx, delta_s: 0.5 }], idx);
+    });
+  }
+  if (els.qeSpeedSeg) {
+    for (const btn of els.qeSpeedSeg.querySelectorAll(".seg-btn")) {
+      btn.addEventListener("click", () => {
+        const idx = activeEditCutIndex();
+        const spd = Number(btn.dataset.speed);
+        if (idx >= 0 && Number.isFinite(spd)) editPlan([{ op: "set_speed", index: idx, speed: spd }], idx);
+      });
+    }
+  }
+  if (els.qeStabSeg) {
+    for (const btn of els.qeStabSeg.querySelectorAll(".seg-btn")) {
+      btn.addEventListener("click", () => {
+        const idx = activeEditCutIndex();
+        const mode = btn.dataset.stab || "off";
+        if (idx >= 0 && liveSchedule[idx] && !liveSchedule[idx].isStill) {
+          editPlan([{ op: "set_stabilize", index: idx, mode }], idx);
+        }
+      });
+    }
+  }
+  if (els.qeTransitionSeg) {
+    for (const btn of els.qeTransitionSeg.querySelectorAll(".seg-btn")) {
+      btn.addEventListener("click", () => {
+        const idx = activeEditCutIndex();
+        const kind = btn.dataset.tr || "cut";
+        if (idx > 0) editPlan([{ op: "set_transition", index: idx, kind }], idx);
+      });
+    }
+  }
+  if (els.qePin) {
+    els.qePin.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "pin_toggle", index: idx }], idx);
+    });
+  }
+  if (els.qeSpeed) {
+    els.qeSpeed.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx < 0 || !liveSchedule[idx]) return;
+      const cur = Number(liveSchedule[idx].entry.speed_start ?? liveSchedule[idx].entry.speed ?? 1);
+      const next = cur < 0.85 ? 1.5 : (cur > 1.2 ? 1.0 : 0.5);
+      editPlan([{ op: "set_speed", index: idx, speed: next }], idx);
+    });
+  }
+  if (els.qeTransition) {
+    els.qeTransition.addEventListener("change", () => {
+      const idx = activeEditCutIndex();
+      if (idx > 0) editPlan([{ op: "set_transition", index: idx, kind: els.qeTransition.value }], idx);
+    });
+  }
+  if (els.qeSpotlight) {
+    els.qeSpotlight.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "toggle_spotlight", index: idx }], idx);
+    });
+  }
+  if (els.liveQuikSmoothBtn) {
+    els.liveQuikSmoothBtn.addEventListener("click", () => {
+      if (!currentPlan) return;
+      const curIdx = Math.max(0, activeEditCutIndex());
+      editPlan([{ op: "quik_smooth", mode: "quik", slow_wild: true }], curIdx);
+      toast("Applied GoPro Quik Smooth (HyperSmooth + silky crossfades + 0.65× wild 50fps cuts)", "ok");
+    });
+  }
+  if (els.liveStabMode) {
+    els.liveStabMode.addEventListener("change", () => {
+      if (!currentPlan) return;
+      const mode = els.liveStabMode.value || "off";
+      const curIdx = Math.max(0, activeEditCutIndex());
+      editPlan([{ op: "set_stabilize", all: true, mode }], curIdx);
+      toast(mode === "off" ? "Stabilization turned off" : `Stabilization set to ${mode} (2-pass HyperSmooth)`, "ok");
+    });
+  }
+  if (els.qeStabilize) {
+    els.qeStabilize.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx < 0 || !liveSchedule[idx] || liveSchedule[idx].isStill) return;
+      const cur = liveSchedule[idx].stabilizeMode || "off";
+      const next = cur === "off" ? "quik" : (cur === "quik" ? "locked" : "off");
+      editPlan([{ op: "set_stabilize", index: idx, mode: next }], idx);
+    });
+  }
+  if (els.qeSwap) {
+    els.qeSwap.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "swap", index: idx }], idx);
+    });
+  }
+  if (els.qeMoveLeft) {
+    els.qeMoveLeft.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx > 0) editPlan([{ op: "reorder", from_index: idx, to_index: idx - 1 }], idx - 1);
+    });
+  }
+  if (els.qeMoveRight) {
+    els.qeMoveRight.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0 && idx < liveSchedule.length - 1) {
+        editPlan([{ op: "reorder", from_index: idx, to_index: idx + 1 }], idx + 1);
+      }
+    });
+  }
+  if (els.qeRemove) {
+    els.qeRemove.addEventListener("click", () => {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) editPlan([{ op: "remove_entry", index: idx }], Math.max(0, idx - 1));
+    });
+  }
+
+  // Live style/audio/framing updates the moment toolbar controls change
+  for (const liveCtrl of [els.aspect, els.lut, els.theme, els.portraitBg, els.audioMix, els.dropPunch]) {
+    if (!liveCtrl) continue;
+    liveCtrl.addEventListener("change", () => {
+      updateLiveStageAppearance();
+      if (liveSchedule.length) renderLiveFrame(liveClockT, false);
+    });
+  }
   if (els.planUndoBtn) els.planUndoBtn.addEventListener("click", undoPlan);
   if (els.planRedoBtn) els.planRedoBtn.addEventListener("click", redoPlan);
-  if (els.planApplyTitlesBtn) els.planApplyTitlesBtn.addEventListener("click", applyPlanTitles);
-  if (els.monitorPlayBtn) els.monitorPlayBtn.addEventListener("click", toggleMonitorPlayback);
-  if (els.monitorPrevBtn) els.monitorPrevBtn.addEventListener("click", () => jumpMonitorCut(-1));
-  if (els.monitorNextBtn) els.monitorNextBtn.addEventListener("click", () => jumpMonitorCut(1));
-  if (els.monitorSplitBtn) els.monitorSplitBtn.addEventListener("click", splitAtMonitorPlayhead);
-  if (els.monitorScrub) {
-    const scrubFromClientX = (clientX) => {
-      const rect = els.monitorScrub.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || monitorTotalS <= 0) return;
-      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      seekMonitorToTimeline(frac * monitorTotalS);
-    };
-    els.monitorScrub.addEventListener("pointerdown", (e) => {
-      isScrubbingMonitor = true;
-      if (typeof els.monitorScrub.setPointerCapture === "function") {
-        try { els.monitorScrub.setPointerCapture(e.pointerId); } catch {}
-      }
-      scrubFromClientX(e.clientX);
+  if (els.planDedupeBtn) {
+    els.planDedupeBtn.addEventListener("click", async () => {
+      if (!currentPlan) return;
+      const before = extractPlanEntries(currentPlan).length;
+      const thresh = els.visualDup ? clampInt(els.visualDup.value, 0, 24, 14) : 14;
+      await editPlan([{ op: "deduplicate", visual_threshold: Math.max(12, thresh) }], 0);
+      const after = currentPlan ? extractPlanEntries(currentPlan).length : 0;
+      const removed = Math.max(0, before - after);
+      toast(
+        removed > 0
+          ? `Removed ${removed} duplicate / near-identical clip${removed === 1 ? "" : "s"} (${after} unique cuts left)`
+          : "No duplicate or near-identical clips found",
+        removed > 0 ? "ok" : "",
+      );
     });
-    els.monitorScrub.addEventListener("pointermove", (e) => {
-      if (isScrubbingMonitor) scrubFromClientX(e.clientX);
-    });
-    els.monitorScrub.addEventListener("pointerup", () => { isScrubbingMonitor = false; });
-    els.monitorScrub.addEventListener("pointercancel", () => { isScrubbingMonitor = false; });
   }
+  if (els.planApplyTitlesBtn) els.planApplyTitlesBtn.addEventListener("click", applyPlanTitles);
   if (els.promoteFinalBtn) els.promoteFinalBtn.addEventListener("click", () => renderCurrentPlan(false));
   if (els.modalCancel) els.modalCancel.addEventListener("click", cancelActiveRender);
   if (els.reopenModalBtn) {
@@ -2785,8 +3661,33 @@
   }
   if (els.songAudio) {
     els.songAudio.addEventListener("timeupdate", updateSparklinePlayhead);
-    els.songAudio.addEventListener("seeked", updateSparklinePlayhead);
-    els.songAudio.addEventListener("ended", updateSparklinePlayhead);
+    els.songAudio.addEventListener("seeked", () => {
+      updateSparklinePlayhead();
+      if (liveSchedule.length && !liveScrubbing) {
+        const mapped = Math.max(0, Math.min(liveTotalDur, (els.songAudio.currentTime || 0) - liveSongStartOffset));
+        if (Math.abs(mapped - liveClockT) > 0.25) {
+          liveClockT = mapped;
+          renderLiveFrame(liveClockT, true);
+        }
+      }
+    });
+    els.songAudio.addEventListener("play", () => {
+      if (liveSchedule.length && !livePlaying) {
+        liveClockT = Math.max(0, Math.min(liveTotalDur, (els.songAudio.currentTime || 0) - liveSongStartOffset));
+        livePlaying = true;
+        liveLastFrameMs = performance.now();
+        updateLivePlayButton();
+        renderLiveFrame(liveClockT, true);
+        if (!liveRafId) liveRafId = requestAnimationFrame(liveTick);
+      }
+    });
+    els.songAudio.addEventListener("pause", () => {
+      if (livePlaying) pauseLivePreview();
+    });
+    els.songAudio.addEventListener("ended", () => {
+      updateSparklinePlayhead();
+      if (livePlaying) pauseLivePreview();
+    });
   }
 
   els.modalClose.addEventListener("click", closeModal);
@@ -2828,32 +3729,37 @@
       return;
     }
     if (e.key === " ") {
-      // Let focused buttons/thumb-wraps handle Space natively; otherwise toggle song audio.
+      // Let focused buttons/thumb-wraps handle Space natively; otherwise toggle Live Preview (or song audio).
       const activeTag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
       if (activeTag === "BUTTON" || (document.activeElement && document.activeElement.classList.contains("thumb-wrap"))) {
         return;
       }
+      if (liveSchedule.length) {
+        e.preventDefault();
+        toggleLivePlayback();
+        return;
+      }
       if (els.songAudio && currentSongPath) {
         e.preventDefault();
-        if (currentPlan && els.programMonitor && !els.programMonitor.classList.contains("hidden")) {
-          toggleMonitorPlayback();
-        } else if (els.songAudio.paused) {
-          els.songAudio.play().catch(() => {});
-        } else {
-          els.songAudio.pause();
-        }
+        if (els.songAudio.paused) els.songAudio.play().catch(() => {});
+        else els.songAudio.pause();
       }
       return;
     }
-    if (currentPlan && (e.key === "j" || e.key === "J" || e.key === "k" || e.key === "K" || e.key === "l" || e.key === "L" || e.key === "s" || e.key === "S")) {
-      const k = e.key.toLowerCase();
+    if ((e.key === "[" || e.key === "]") && liveSchedule.length) {
       e.preventDefault();
-      if (k === "j") seekMonitorToTimeline(monitorTimeS - 2.0);
-      else if (k === "k") stopMonitorPlayback();
-      else if (k === "l") {
-        if (!monitorPlaying) startMonitorPlayback();
-      } else if (k === "s") splitAtMonitorPlayhead();
+      const cur = activeEditCutIndex();
+      const next = e.key === "[" ? Math.max(0, cur - 1) : Math.min(liveSchedule.length - 1, cur + 1);
+      jumpLivePreviewToCut(next, { preservePlay: true });
       return;
+    }
+    if ((e.key === "j" || e.key === "J" || e.key === "l" || e.key === "L") && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0 && liveSchedule[idx] && !liveSchedule[idx].isStill) {
+        e.preventDefault();
+        editPlan([{ op: "slip", index: idx, delta_s: (e.key === "j" || e.key === "J") ? -0.5 : 0.5 }], idx);
+        return;
+      }
     }
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       if (e.target === els.songSparkline) return;

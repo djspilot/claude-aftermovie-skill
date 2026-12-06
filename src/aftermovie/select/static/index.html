@@ -3,69 +3,77 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Aftermovie — pick your clips</title>
-  <link rel="stylesheet" href="style.css?v=12">
+  <title>Aftermovie Studio</title>
+  <link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-primary">
       <div class="title-group">
+        <span class="brand-dot" aria-hidden="true"></span>
         <h1 class="title">Aftermovie</h1>
         <span id="engine-badge" class="engine-badge hidden" title="Active editor server engine"></span>
       </div>
+
       <div class="toolbar" role="toolbar" aria-label="Render controls">
-        <label class="ctrl length-ctrl">
-          <span>Length</span>
-          <select id="length-mode" aria-label="Length mode">
-            <option value="full" selected>Full song</option>
-            <option value="90">90s</option>
-            <option value="60">60s</option>
-            <option value="30">30s</option>
-            <option value="custom">Custom…</option>
-          </select>
-          <input id="length-custom" class="length-custom hidden" type="number"
-                 min="10" max="600" step="5" value="90"
-                 aria-label="Custom target length in seconds">
-          <span id="length-custom-suffix" class="suffix length-custom-suffix hidden">s</span>
-        </label>
-        <label class="ctrl">
-          <span>Pace</span>
-          <select id="pace" aria-label="Pace">
-            <option value="auto" selected>auto</option>
-            <option value="slow">slow</option>
-            <option value="medium">medium</option>
-            <option value="fast">fast</option>
-          </select>
-        </label>
-        <label class="ctrl">
-          <span>Theme</span>
-          <select id="theme" aria-label="Theme">
-            <option value="">custom</option>
-          </select>
-        </label>
-        <label class="ctrl">
-          <span>Aspect</span>
-          <select id="aspect" aria-label="Aspect ratio">
-            <option value="16:9" selected>16:9</option>
-            <option value="9:16">9:16</option>
-            <option value="1:1">1:1</option>
-          </select>
-        </label>
+        <div class="toolbar-group">
+          <label class="ctrl length-ctrl">
+            <span>Length</span>
+            <select id="length-mode" aria-label="Length mode">
+              <option value="full" selected>Full song</option>
+              <option value="90">90s</option>
+              <option value="60">60s</option>
+              <option value="30">30s</option>
+              <option value="custom">Custom…</option>
+            </select>
+            <input id="length-custom" class="length-custom hidden" type="number"
+                   min="10" max="600" step="5" value="90"
+                   aria-label="Custom target length in seconds">
+            <span id="length-custom-suffix" class="suffix length-custom-suffix hidden">s</span>
+          </label>
+          <label class="ctrl">
+            <span>Pace</span>
+            <select id="pace" aria-label="Pace">
+              <option value="auto" selected>Auto</option>
+              <option value="slow">Slow</option>
+              <option value="medium">Medium</option>
+              <option value="fast">Fast</option>
+            </select>
+          </label>
+          <label class="ctrl">
+            <span>Theme</span>
+            <select id="theme" aria-label="Theme">
+              <option value="">Custom</option>
+            </select>
+          </label>
+          <label class="ctrl">
+            <span>Aspect</span>
+            <select id="aspect" aria-label="Aspect ratio">
+              <option value="16:9" selected>16:9</option>
+              <option value="9:16">9:16</option>
+              <option value="1:1">1:1</option>
+            </select>
+          </label>
+        </div>
+
         <span id="counter" class="counter" aria-live="polite">0 of 0 selected</span>
-        <button id="generate-plan-btn" class="btn ghost" type="button"
-                title="Score clips against the song and preview the Plan timeline without rendering">
-          ✨ Generate Plan
-        </button>
-        <button id="render-preview-btn" class="btn secondary" type="button"
-                title="Quarter-res, no LUT, no reframe — fast iteration">
-          ⚡ Render Preview
-        </button>
-        <button id="render" class="btn primary" type="button">▶ Render Final</button>
+
+        <div class="toolbar-actions">
+          <button id="generate-plan-btn" class="btn ghost" type="button"
+                  title="Score clips against the song and refresh the timeline without rendering">
+            ✨ Generate Plan
+          </button>
+          <button id="render-preview-btn" class="btn secondary" type="button"
+                  title="Jump to instant live real-time preview">
+            ⚡ Render Preview
+          </button>
+          <button id="render" class="btn primary" type="button">▶ Render Final</button>
+        </div>
       </div>
     </div>
 
     <details class="advanced-bar" id="advanced-controls">
-      <summary class="advanced-summary">Fine-tune options (LUT, transitions, audio, reuse, stabilization)</summary>
+      <summary class="advanced-summary">Fine-tune options (look, transitions, audio, reuse, stabilization)</summary>
       <div class="advanced-controls-row">
         <label class="ctrl"
                title="How many distinct sub-clips each source video may contribute. 1 = each file appears at most once.">
@@ -83,7 +91,7 @@
           <span>Similar clips</span>
           <select id="visual-dup" aria-label="Similar-clip filter">
             <option value="0">keep all</option>
-            <option value="8" selected>filter twins</option>
+            <option value="12" selected>filter twins</option>
             <option value="16">aggressive</option>
           </select>
         </label>
@@ -122,7 +130,7 @@
           <span>Reframe</span>
         </label>
         <label class="check">
-          <input id="keep-bursts" type="checkbox" checked>
+          <input id="keep-bursts" type="checkbox">
           <span>Keep nearby</span>
         </label>
         <label class="check"
@@ -131,7 +139,7 @@
           <span>Strict timeline</span>
         </label>
         <label class="check"
-               title="Deshake clips whose GoPro gyro shows sustained camera shake.">
+               title="Stabilize shaky clips using 2-pass HyperSmooth.">
           <input id="stabilize" type="checkbox">
           <span>Stabilize</span>
         </label>
@@ -184,10 +192,11 @@
 
   <div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="Notifications"></div>
 
-  <main>
+  <main class="studio-main">
+    <!-- Compact Song Bar -->
     <section id="song-section" class="song-section" aria-label="Song picker">
       <div class="song-row song-current">
-        <span class="song-label">Song:</span>
+        <span class="song-label">Soundtrack</span>
         <span id="song-current-path" class="song-current-path" title="">none selected</span>
         <span id="song-meta" class="song-meta" aria-live="polite"></span>
         <svg id="song-sparkline" class="song-sparkline" viewBox="0 0 200 28"
@@ -198,30 +207,35 @@
         <audio id="song-audio" class="song-audio hidden" controls preload="metadata"
                aria-label="Song preview player"></audio>
       </div>
-      <div class="song-row song-pick">
-        <label class="ctrl song-file-ctrl">
-          <span>File</span>
-          <input id="song-file" type="file" accept="audio/*"
-                 aria-label="Pick a song file">
-        </label>
-        <label class="ctrl song-path-ctrl">
-          <span>Path</span>
-          <input id="song-path" type="text"
-                 placeholder="/absolute/path/to/song.mp3"
-                 aria-label="Paste an absolute song path">
-        </label>
-        <button id="song-use-path-btn" class="btn ghost" type="button">Use this song</button>
-      </div>
-      <div class="song-row song-suggestions">
-        <span class="song-row-label">In folder</span>
-        <div id="song-candidates" class="song-candidates"
-             role="group" aria-label="Candidate songs"></div>
-      </div>
-      <div class="song-row song-recents">
-        <span class="song-row-label">Recent</span>
-        <div id="song-recents" class="song-recents-list"
-             role="group" aria-label="Recent songs"></div>
-      </div>
+      <details class="song-more">
+        <summary class="song-more-summary">Change song (upload, path, folder, or recent)</summary>
+        <div class="song-more-body">
+          <div class="song-row song-pick">
+            <label class="ctrl song-file-ctrl">
+              <span>File</span>
+              <input id="song-file" type="file" accept="audio/*"
+                     aria-label="Pick a song file">
+            </label>
+            <label class="ctrl song-path-ctrl">
+              <span>Path</span>
+              <input id="song-path" type="text"
+                     placeholder="/absolute/path/to/song.mp3"
+                     aria-label="Paste an absolute song path">
+            </label>
+            <button id="song-use-path-btn" class="btn ghost" type="button">Use this song</button>
+          </div>
+          <div class="song-row song-suggestions">
+            <span class="song-row-label">In folder</span>
+            <div id="song-candidates" class="song-candidates"
+                 role="group" aria-label="Candidate songs"></div>
+          </div>
+          <div class="song-row song-recents">
+            <span class="song-row-label">Recent</span>
+            <div id="song-recents" class="song-recents-list"
+                 role="group" aria-label="Recent songs"></div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <div id="status" class="status" role="status" aria-live="polite">Loading sources…</div>
@@ -232,6 +246,244 @@
       <button id="reopen-modal-btn" class="btn ghost hidden" type="button">Show progress</button>
     </div>
 
+    <!-- Primary Studio Workspace: Live Preview Monitor + Per-Clip Editor + Filmstrip Timeline -->
+    <section id="plan-panel" class="plan-panel hidden" aria-label="Plan timeline">
+      <div class="plan-header">
+        <div class="plan-header-left">
+          <h2 class="plan-title">Timeline Studio</h2>
+          <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
+        </div>
+        <div class="plan-header-actions">
+          <button id="plan-dedupe-btn" class="btn ghost hidden" type="button"
+                  title="Remove duplicate source clips and near-identical visual twins from this timeline (undoable with ⌘Z)">🧹 Deduplicate</button>
+          <button id="plan-undo-btn" class="btn ghost hidden" type="button" disabled
+                  title="Undo last plan edit (⌘Z / Ctrl+Z)">↩ Undo</button>
+          <button id="plan-redo-btn" class="btn ghost hidden" type="button" disabled
+                  title="Redo plan edit (⌘⇧Z / Ctrl+Shift+Z)">↪ Redo</button>
+          <label id="plan-multi-aspect-wrap" class="check hidden"
+                 title="Export both 16:9 landscape and 9:16 vertical Reel in one render">
+            <input id="plan-multi-aspect" type="checkbox">
+            <span>16:9 + 9:16</span>
+          </label>
+          <button id="plan-preview-btn" class="btn secondary hidden" type="button"
+                  title="Play instant Rust real-time preview of this plan (no prerender wait)">⚡ Live Preview</button>
+          <button id="plan-export-preview-btn" class="btn ghost hidden" type="button"
+                  title="Export a 480p preview MP4 file to disk">Export 480p MP4</button>
+          <button id="plan-render-btn" class="btn primary hidden" type="button"
+                  title="Render the final MP4 from this exact plan">▶ Render Plan</button>
+        </div>
+      </div>
+
+      <div id="plan-empty" class="plan-empty hidden">Click <strong>✨ Generate Plan</strong> to start real-time editing and playback.</div>
+
+      <!-- 2-Column Studio Deck: Live Monitor (left) + Active Clip Editor (right) -->
+      <div id="live-preview-shell" class="live-preview-shell hidden" aria-label="Real-time timeline preview">
+        <div class="studio-workspace">
+          <!-- Left: Video Monitor + Transport + Multi-Cut Scrubber -->
+          <div class="studio-monitor-col">
+            <div class="live-stage-wrap">
+              <div id="live-stage" class="live-stage aspect-16-9">
+                <img id="live-bg-blur" class="live-bg-blur hidden" alt="" aria-hidden="true">
+                <video id="live-deck-a" class="live-deck" playsinline preload="auto"></video>
+                <video id="live-deck-b" class="live-deck" playsinline preload="auto"></video>
+                <img id="live-still" class="live-still hidden" alt="">
+                <div id="live-black-veil" class="live-black-veil" aria-hidden="true"></div>
+                <div id="live-title-overlay" class="live-title-overlay hidden" aria-hidden="true">
+                  <div id="live-title-main" class="live-title-main"></div>
+                  <div id="live-title-sub" class="live-title-sub"></div>
+                </div>
+                <div id="live-hud-top" class="live-hud-top">
+                  <span id="live-cut-pill" class="live-cut-pill">Cut #1</span>
+                  <span id="live-engine-pill" class="live-engine-pill">⚡ Rust Live</span>
+                </div>
+                <div id="live-buffering" class="live-buffering hidden" aria-hidden="true">Loading cut…</div>
+              </div>
+            </div>
+
+            <div class="live-controls-bar">
+              <div class="live-transport-left">
+                <button id="live-prev-btn" class="btn ghost live-btn" type="button" title="Previous cut ([)">⏮</button>
+                <button id="live-play-btn" class="btn primary live-btn" type="button" title="Play / Pause real-time preview (Space)">▶ Play</button>
+                <button id="live-next-btn" class="btn ghost live-btn" type="button" title="Next cut (])">⏭</button>
+                <button id="live-loop-btn" class="btn ghost live-btn" type="button" aria-pressed="false" title="Loop the current cut while fine-tuning">🔁 Loop</button>
+                <span id="live-timecode" class="live-timecode">0:00.0 / 0:00.0</span>
+              </div>
+              <div class="live-transport-right">
+                <button id="live-quik-smooth-btn" class="btn quik-btn live-btn" type="button"
+                        title="One-click GoPro Quik smoothness: 2-pass HyperSmooth stabilization on all clips, silky crossfades, and 0.65× slow-mo on wild 50fps shots (undoable with ⌘Z)">
+                  🎬 GoPro Quik Smooth
+                </button>
+                <label class="ctrl live-stab-ctrl" title="2-pass HyperSmooth stabilization strength for live preview & final render">
+                  <span>Stabilize</span>
+                  <select id="live-stab-mode" class="qe-select" aria-label="Stabilization strength">
+                    <option value="off">Off</option>
+                    <option value="gentle">Gentle</option>
+                    <option value="quik">GoPro Quik</option>
+                    <option value="locked">Locked</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div id="live-scrubber" class="live-scrubber" role="slider" tabindex="0"
+                 aria-label="Live timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="live-scrubber-segments" class="live-scrubber-segments"></div>
+              <div id="live-scrubber-playhead" class="live-scrubber-playhead"></div>
+            </div>
+
+            <div class="live-subbar">
+              <label class="check live-opt" title="Automatically jump and preview whenever you edit a cut, transition, speed, or title">
+                <input id="live-auto-preview" type="checkbox" checked>
+                <span>Auto-preview edits</span>
+              </label>
+              <label class="check live-opt" title="Stream baked 480p Rust-cached cut segments instead of direct source files + GPU stabilization">
+                <input id="live-proxy-mode" type="checkbox">
+                <span>Rust 480p proxy</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Right: Always-Ready Modern Per-Clip Editor Panel -->
+          <aside id="live-quick-edit" class="studio-editor-col live-quick-edit" aria-label="Edit active clip">
+            <div class="editor-card-header">
+              <div class="editor-card-title-wrap">
+                <span class="editor-eyebrow">Active Clip</span>
+                <strong id="live-edit-label" class="live-edit-label">Cut #1</strong>
+                <span id="live-edit-window" class="editor-window-meta">0.0s – 2.0s · 2.0s slot</span>
+              </div>
+              <div class="editor-order-btns">
+                <button id="qe-move-left" class="btn ghost icon-btn" type="button" title="Move cut earlier">←</button>
+                <button id="qe-move-right" class="btn ghost icon-btn" type="button" title="Move cut later">→</button>
+                <button id="qe-pin" class="btn ghost icon-btn" type="button" title="Pin this cut">📌</button>
+                <button id="qe-remove" class="btn ghost icon-btn qe-danger" type="button" title="Remove cut from timeline">✕</button>
+              </div>
+            </div>
+
+            <!-- Timing: Slip & Trim -->
+            <div class="editor-section">
+              <div class="editor-section-head">
+                <span>Moment (Slip Window)</span>
+                <span class="editor-hint">J / L keys</span>
+              </div>
+              <div class="btn-group-row">
+                <button id="qe-slip-back-lg" class="btn ghost qe-btn" type="button" title="Slip 1.0s earlier">« -1s</button>
+                <button id="qe-slip-back" class="btn ghost qe-btn" type="button" title="Slip 0.5s earlier (J)">‹ -0.5s</button>
+                <button id="qe-slip-fwd" class="btn ghost qe-btn" type="button" title="Slip 0.5s later (L)">+0.5s ›</button>
+                <button id="qe-slip-fwd-lg" class="btn ghost qe-btn" type="button" title="Slip 1.0s later">+1s »</button>
+              </div>
+            </div>
+
+            <div class="editor-section">
+              <div class="editor-section-head">
+                <span>Clip Duration (Trim)</span>
+              </div>
+              <div class="btn-group-row">
+                <button id="qe-trim-short-lg" class="btn ghost qe-btn" type="button" title="Shorten cut -0.5s">−0.5s</button>
+                <button id="qe-trim-short" class="btn ghost qe-btn" type="button" title="Shorten cut -0.25s">−0.25s</button>
+                <button id="qe-trim-long" class="btn ghost qe-btn" type="button" title="Lengthen cut +0.25s">+0.25s</button>
+                <button id="qe-trim-long-lg" class="btn ghost qe-btn" type="button" title="Lengthen cut +0.5s">+0.5s</button>
+              </div>
+            </div>
+
+            <!-- Speed Segmented Control -->
+            <div class="editor-section">
+              <div class="editor-section-head">
+                <span>Playback Speed</span>
+                <button id="qe-speed" class="link-mini hidden" type="button">1× Speed</button>
+              </div>
+              <div id="qe-speed-seg" class="seg-control" role="group" aria-label="Clip speed">
+                <button type="button" class="seg-btn" data-speed="0.5">0.5×</button>
+                <button type="button" class="seg-btn" data-speed="0.65">0.65×</button>
+                <button type="button" class="seg-btn" data-speed="1">1.0×</button>
+                <button type="button" class="seg-btn" data-speed="1.5">1.5×</button>
+              </div>
+            </div>
+
+            <!-- Stabilization Segmented Control -->
+            <div class="editor-section">
+              <div class="editor-section-head">
+                <span>Stabilization (Rust HyperSmooth)</span>
+                <button id="qe-stabilize" class="link-mini hidden" type="button">🎥 Stab</button>
+              </div>
+              <div id="qe-stab-seg" class="seg-control" role="group" aria-label="Clip stabilization">
+                <button type="button" class="seg-btn" data-stab="off">Off</button>
+                <button type="button" class="seg-btn" data-stab="gentle">Gentle</button>
+                <button type="button" class="seg-btn" data-stab="quik">Quik</button>
+                <button type="button" class="seg-btn" data-stab="locked">Locked</button>
+              </div>
+            </div>
+
+            <!-- Transition In Segmented Control -->
+            <div class="editor-section">
+              <div class="editor-section-head">
+                <span>Transition In</span>
+                <select id="qe-transition" class="qe-select hidden" aria-label="Transition into active cut">
+                  <option value="cut">cut</option>
+                  <option value="crossfade">crossfade</option>
+                  <option value="whip">whip</option>
+                  <option value="fadeblack">fadeblack</option>
+                </select>
+              </div>
+              <div id="qe-transition-seg" class="seg-control" role="group" aria-label="Transition in">
+                <button type="button" class="seg-btn" data-tr="cut">Cut</button>
+                <button type="button" class="seg-btn" data-tr="crossfade">Fade</button>
+                <button type="button" class="seg-btn" data-tr="whip">Whip</button>
+                <button type="button" class="seg-btn" data-tr="fadeblack">Black</button>
+              </div>
+            </div>
+
+            <!-- Audio Spotlight & Swap Shot -->
+            <div class="editor-section editor-actions-row">
+              <button id="qe-spotlight" class="btn ghost qe-action-btn" type="button" title="Duck music so this clip's audio stands out">
+                🎙️ Audio Spotlight
+              </button>
+              <button id="qe-swap" class="btn ghost qe-action-btn" type="button" title="Replace this cut with the next best unused clip">
+                🔀 Swap Shot
+              </button>
+            </div>
+
+            <!-- Compact Score Breakdown ("Why this shot won") -->
+            <div id="live-score-bars" class="editor-score-bars" aria-label="Shot scoring breakdown"></div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- Visual Filmstrip Timeline -->
+      <div id="plan-timeline" class="plan-timeline" role="list" aria-label="Plan entries"></div>
+
+      <!-- Inline Titles & Chapters Bar -->
+      <div id="plan-titles-bar" class="plan-titles-bar hidden" aria-label="Titles and chapters">
+        <label class="ctrl title-input-ctrl">
+          <span>Title</span>
+          <input id="plan-title-text" type="text" placeholder="Opening title" aria-label="Opening title">
+        </label>
+        <label class="ctrl title-input-ctrl">
+          <span>Subtitle</span>
+          <input id="plan-title-sub" type="text" placeholder="Subtitle / dates" aria-label="Opening subtitle">
+        </label>
+        <label class="ctrl title-input-ctrl">
+          <span>Outro</span>
+          <input id="plan-outro-text" type="text" placeholder="Outro text (optional)" aria-label="Outro text">
+        </label>
+        <label class="check">
+          <input id="plan-chapters-check" type="checkbox">
+          <span>Day chapters</span>
+        </label>
+        <button id="plan-apply-titles-btn" class="btn ghost" type="button">Apply titles</button>
+      </div>
+
+      <!-- Legacy expandable deep-inspector kept for source clip preview on click -->
+      <div id="plan-inspector" class="plan-inspector hidden" aria-label="Why this clip won">
+        <div class="inspector-header">
+          <strong id="inspector-title">Entry details</strong>
+          <span id="inspector-subtitle" class="inspector-subtitle"></span>
+          <button id="inspector-close" class="btn ghost" type="button" aria-label="Close inspector">✕</button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </div>
+    </section>
+
+    <!-- Import from devices (collapsible) -->
     <details id="import-panel" class="import-panel hidden">
       <summary class="import-summary">Import from devices</summary>
       <div class="import-body">
@@ -269,109 +521,34 @@
       </div>
     </details>
 
-    <div class="grid-toolbar" aria-label="Filter and select clips">
-      <div class="filter-pills" role="group" aria-label="Filter clips by type">
-        <button class="filter-pill active" data-filter="all" type="button">All</button>
-        <button class="filter-pill" data-filter="selected" type="button">Selected</button>
-        <button class="filter-pill" data-filter="video" type="button">Videos</button>
-        <button class="filter-pill" data-filter="still" type="button">Photos</button>
-        <button class="filter-pill" data-filter="live_photo" type="button">Live Photos</button>
-        <button class="filter-pill" data-filter="favorited" type="button">★ Favorites</button>
-        <button class="filter-pill" data-filter="banned" type="button">⛔ Banned</button>
-        <button class="filter-pill" data-filter="not_in_plan" type="button">Not in plan</button>
+    <!-- Source Clip Library Section -->
+    <section class="library-section" aria-label="Source clip library">
+      <div class="library-header">
+        <h2 class="library-title">Clip Library</h2>
+        <span class="library-hint">Click to include/exclude · <strong>+ Plan</strong> adds directly after active cut</span>
       </div>
-      <input id="grid-search" class="grid-search" type="search"
-             placeholder="Search filenames…" aria-label="Search clip filenames">
-      <div class="grid-bulk-actions">
-        <button id="select-all" class="btn ghost" type="button">Select all</button>
-        <button id="deselect-all" class="btn ghost" type="button">Deselect all</button>
-        <button id="shortcuts-btn" class="btn ghost kbd-hint" type="button"
-                title="Keyboard shortcuts: ←/→ navigate · Space play/pause · F favorite · X exclude · Drag cuts to reorder">? Keys</button>
+      <div class="grid-toolbar" aria-label="Filter and select clips">
+        <div class="filter-pills" role="group" aria-label="Filter clips by type">
+          <button class="filter-pill active" data-filter="all" type="button">All</button>
+          <button class="filter-pill" data-filter="selected" type="button">Selected</button>
+          <button class="filter-pill" data-filter="video" type="button">Videos</button>
+          <button class="filter-pill" data-filter="still" type="button">Photos</button>
+          <button class="filter-pill" data-filter="live_photo" type="button">Live Photos</button>
+          <button class="filter-pill" data-filter="favorited" type="button">★ Favorites</button>
+          <button class="filter-pill" data-filter="banned" type="button">⛔ Banned</button>
+          <button class="filter-pill" data-filter="not_in_plan" type="button">Not in plan</button>
+        </div>
+        <input id="grid-search" class="grid-search" type="search"
+               placeholder="Search clips…" aria-label="Search clip filenames">
+        <div class="grid-bulk-actions">
+          <button id="select-all" class="btn ghost" type="button">Select all</button>
+          <button id="deselect-all" class="btn ghost" type="button">Deselect all</button>
+          <button id="shortcuts-btn" class="btn ghost kbd-hint" type="button"
+                  title="Keyboard shortcuts: Space play/pause · [ / ] prev/next cut · J / L slip · ⌘Z undo">? Keys</button>
+        </div>
       </div>
-    </div>
 
-    <div id="grid" class="grid" aria-label="Clip thumbnails"></div>
-
-    <section id="plan-panel" class="plan-panel hidden" aria-label="Plan timeline">
-      <div class="plan-header">
-        <div class="plan-header-left">
-          <h2 class="plan-title">Plan timeline</h2>
-          <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
-        </div>
-        <div class="plan-header-actions">
-          <button id="plan-undo-btn" class="btn ghost hidden" type="button" disabled
-                  title="Undo last plan edit (⌘Z / Ctrl+Z)">↩ Undo</button>
-          <button id="plan-redo-btn" class="btn ghost hidden" type="button" disabled
-                  title="Redo plan edit (⌘⇧Z / Ctrl+Shift+Z)">↪ Redo</button>
-          <label id="plan-multi-aspect-wrap" class="check hidden"
-                 title="Export both 16:9 landscape and 9:16 vertical Reel in one render">
-            <input id="plan-multi-aspect" type="checkbox">
-            <span>16:9 + 9:16</span>
-          </label>
-          <button id="plan-preview-btn" class="btn secondary hidden" type="button"
-                  title="Render a fast preview of this exact plan">⚡ Preview Plan</button>
-          <button id="plan-render-btn" class="btn primary hidden" type="button"
-                  title="Render the final MP4 from this exact plan">▶ Render Plan</button>
-        </div>
-      </div>
-      <div id="plan-titles-bar" class="plan-titles-bar hidden" aria-label="Titles and chapters">
-        <label class="ctrl title-input-ctrl">
-          <span>Title</span>
-          <input id="plan-title-text" type="text" placeholder="Opening title" aria-label="Opening title">
-        </label>
-        <label class="ctrl title-input-ctrl">
-          <span>Subtitle</span>
-          <input id="plan-title-sub" type="text" placeholder="Subtitle / dates" aria-label="Opening subtitle">
-        </label>
-        <label class="ctrl title-input-ctrl">
-          <span>Outro</span>
-          <input id="plan-outro-text" type="text" placeholder="Outro text (optional)" aria-label="Outro text">
-        </label>
-        <label class="check">
-          <input id="plan-chapters-check" type="checkbox">
-          <span>Day chapters</span>
-        </label>
-        <button id="plan-apply-titles-btn" class="btn ghost" type="button">Apply titles</button>
-      </div>
-      <div id="plan-empty" class="plan-empty hidden">Click <strong>✨ Generate Plan</strong> (or Render once) to inspect and steer the timeline.</div>
-      <div id="program-monitor" class="program-monitor hidden" aria-label="Realtime program monitor">
-        <div class="monitor-stage-wrap">
-          <div id="monitor-stage" class="monitor-stage">
-            <video id="deck-a" class="monitor-deck active" playsinline preload="auto" muted></video>
-            <video id="deck-b" class="monitor-deck" playsinline preload="auto" muted></video>
-            <img id="deck-still" class="monitor-deck monitor-still hidden" alt="">
-            <div id="deck-black" class="monitor-black-veil" aria-hidden="true"></div>
-            <div id="deck-title-overlay" class="monitor-title-overlay hidden" aria-live="polite">
-              <div id="deck-title-main" class="monitor-title-main"></div>
-              <div id="deck-title-sub" class="monitor-title-sub"></div>
-            </div>
-            <div id="monitor-cut-hud" class="monitor-cut-hud"></div>
-          </div>
-        </div>
-        <div class="monitor-controls">
-          <div class="monitor-transport">
-            <button id="monitor-prev-btn" class="btn ghost" type="button" title="Previous cut">⏮</button>
-            <button id="monitor-play-btn" class="btn primary" type="button" title="Play / Pause realtime timeline (Space or L/K)">▶ Play</button>
-            <button id="monitor-next-btn" class="btn ghost" type="button" title="Next cut">⏭</button>
-            <button id="monitor-split-btn" class="btn ghost" type="button" title="Split active cut at playhead (S)">✂ Split</button>
-            <span id="monitor-timecode" class="monitor-timecode">00:00.0 / 00:00.0</span>
-            <span id="monitor-proxy-status" class="monitor-proxy-status hidden" title="Native Rust H.264 edit-proxy readiness for instant scrubbing"></span>
-          </div>
-          <div id="monitor-scrub" class="monitor-scrub" role="slider" tabindex="0"
-               aria-label="Realtime timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <canvas id="monitor-waveform" class="monitor-waveform" width="900" height="52"></canvas>
-          </div>
-        </div>
-      </div>
-      <div id="plan-timeline" class="plan-timeline" role="list" aria-label="Plan entries"></div>
-      <div id="plan-inspector" class="plan-inspector hidden" aria-label="Why this clip won">
-        <div class="inspector-header">
-          <strong id="inspector-title">Entry details</strong>
-          <span id="inspector-subtitle" class="inspector-subtitle"></span>
-          <button id="inspector-close" class="btn ghost" type="button" aria-label="Close inspector">✕</button>
-        </div>
-        <div id="inspector-body" class="inspector-body"></div>
-      </div>
+      <div id="grid" class="grid" aria-label="Clip thumbnails"></div>
     </section>
   </main>
 
@@ -453,6 +630,6 @@
     </div>
   </template>
 
-  <script src="app.js?v=12" defer></script>
+  <script src="app.js?v=16" defer></script>
 </body>
 </html>

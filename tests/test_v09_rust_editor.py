@@ -161,6 +161,17 @@ def test_plan_edit_ops_and_undo_redo(
     assert p2["entries"][0]["speed"] == pytest.approx(0.5)
     assert p2["entries"][0]["speed_start"] == pytest.approx(0.5)
 
+    # Trim cut duration +0.25s
+    p2b = svc.edit_plan([{"op": "trim", "index": 0, "delta_s": 0.25}])
+    assert p2b["entries"][0]["out_duration_s"] == pytest.approx(2.25, abs=1e-2)
+
+    # GoPro Quik Smooth & per-cut stabilization ops
+    p2c = svc.edit_plan([{"op": "quik_smooth", "mode": "quik", "slow_wild": True}])
+    assert p2c["stabilize_mode"] == "quik"
+    assert all(e.get("stabilize") is True and e.get("stabilize_mode") == "quik" for e in p2c["entries"])
+    p2d = svc.edit_plan([{"op": "set_stabilize", "index": 0, "mode": "locked"}])
+    assert p2d["entries"][0]["stabilize_mode"] == "locked"
+
     # Toggle Audio Spotlight
     p3 = svc.edit_plan([{"op": "toggle_spotlight", "index": 0}])
     assert p3["entries"][0]["audio_spotlight"] is True
@@ -173,6 +184,13 @@ def test_plan_edit_ops_and_undo_redo(
     p5 = svc.edit_plan([{"op": "insert_clip", "source": str((clips_dir / "clip_b.mp4").resolve())}])
     assert len(p5["entries"]) == 3
     assert Path(p5["entries"][-1]["source"]).name == "clip_b.mp4"
+
+    # Insert duplicate clip_b.mp4, then deduplicate -> removes exact duplicate cleanly
+    p5_dup = svc.edit_plan([{"op": "insert_clip", "source": str((clips_dir / "clip_b.mp4").resolve())}])
+    assert len(p5_dup["entries"]) == 4
+    p5_clean = svc.edit_plan([{"op": "deduplicate", "visual_threshold": 0}])
+    assert len(p5_clean["entries"]) == 3
+    assert len({e["source"] for e in p5_clean["entries"]}) == 3
 
     # Update live Titles & Chapters
     p6 = svc.edit_plan([{
@@ -297,6 +315,7 @@ def test_hybrid_rust_editor_end_to_end(
         code, eng = _http_json(f"{srv.url}api/engine")
         assert code == 200
         assert eng["engine"] == "rust"
+        assert eng.get("realtime_preview") is True
 
         # 2. Native Rust parallel /api/sources with pure-Rust MP4 HMMT + HDR + mvhd probe!
         code, rows = _http_json(f"{srv.url}api/sources")
@@ -361,6 +380,86 @@ def test_hybrid_rust_editor_end_to_end(
         assert code == 200
         assert undone["entries"][0]["start_s"] == pytest.approx(1.0, abs=1e-3)
 
+        # 6. Native Rust real-time preview segment + cache hit + prefetch + status + traversal guard
+        clip_a_path = str((clips_dir / "clip_a.mp4").resolve())
+        seg_q = urllib.parse.urlencode({
+            "path": clip_a_path,
+            "start": "0.2",
+            "end": "1.2",
+            "speed": "1.0",
+        })
+        st1, hdrs1, seg1 = _http_bytes(
+            f"{srv.url}api/preview/segment?{seg_q}",
+            headers={"Range": "bytes=0-63"},
+        )
+        assert st1 == 206
+        assert len(seg1) == 64
+        assert hdrs1.get("accept-ranges") == "bytes"
+        assert hdrs1.get("x-preview-cached") == "0"
+
+        # Second request for the exact same cut hits the Rust preview disk cache immediately.
+        st2, hdrs2, seg2 = _http_bytes(
+            f"{srv.url}api/preview/segment?{seg_q}",
+            headers={"Range": "bytes=0-63"},
+        )
+        assert st2 == 206
+        assert seg2 == seg1
+        assert hdrs2.get("x-preview-cached") == "1"
+
+        # Path traversal outside clips_root MUST be rejected on /api/preview/segment too.
+        bad_seg_q = urllib.parse.urlencode({"path": str(outside.resolve()), "start": "0", "end": "1"})
+        st_bad_seg, _, _ = _http_bytes(f"{srv.url}api/preview/segment?{bad_seg_q}")
+        assert st_bad_seg == 403
+
+        # Prefetch sliding window + preview status endpoint.
+        code_pf, pf = _http_json(
+            f"{srv.url}api/preview/prefetch",
+            method="POST",
+            body={
+                "generation": 1,
+                "clips": [
+                    {"path": clip_a_path, "start_s": 0.2, "end_s": 1.2, "speed": 1.0},
+                    {"path": str((clips_dir / "clip_b.mp4").resolve()), "start_s": 0.0, "end_s": 1.0, "speed": 1.0},
+                ],
+            },
+        )
+        assert code_pf == 200
+        assert pf["ok"] is True
+        assert pf["cached"] >= 1
+        assert pf["generation"] == 1
+
+        code_ps, ps = _http_json(f"{srv.url}api/preview/status")
+        assert code_ps == 200
+        assert ps["engine"] == "rust"
+        assert ps["cached_segments"] >= 1
+
+        # 7. Native Rust 2-pass HyperSmooth GPU stabilization curve + prefetch-curves
+        curve_q = urllib.parse.urlencode({
+            "path": clip_a_path,
+            "start": "0.0",
+            "end": "1.2",
+            "stabilize": "quik",
+        })
+        code_c1, c1 = _http_json(f"{srv.url}api/preview/stabilize-curve?{curve_q}")
+        assert code_c1 == 200
+        assert c1["mode"] == "quik"
+        assert c1["zoom"] >= 1.0
+        assert isinstance(c1["frames"], list) and len(c1["frames"]) >= 5
+
+        code_pc, pc = _http_json(
+            f"{srv.url}api/preview/prefetch-curves",
+            method="POST",
+            body={
+                "generation": 1,
+                "clips": [
+                    {"path": clip_a_path, "start_s": 0.0, "end_s": 1.2, "stabilize": "quik"},
+                ],
+            },
+        )
+        assert code_pc == 200
+        assert pc["ok"] is True
+        assert pc["cached"] >= 1
+
 
 # ---- 5. Static frontend contract checks for all 6 v0.9.0 features -----------
 
@@ -381,6 +480,16 @@ def test_v09_editor_frontend_wiring():
         'id="plan-chapters-check"',
         'id="plan-apply-titles-btn"',
         'class="pref-btn pref-add-plan',
+        'id="live-preview-shell"',
+        'id="live-deck-a"',
+        'id="live-deck-b"',
+        'id="live-scrubber"',
+        'id="live-quick-edit"',
+        'id="live-auto-preview"',
+        'id="live-proxy-mode"',
+        'id="live-quik-smooth-btn"',
+        'id="live-stab-mode"',
+        'id="qe-stabilize"',
     ):
         assert hook in html, f"index.html missing {hook}"
 
@@ -388,6 +497,14 @@ def test_v09_editor_frontend_wiring():
         "loadEngineInfo",
         "/api/engine",
         "/api/media/clip",
+        "/api/preview/segment",
+        "/api/preview/still",
+        "/api/preview/prefetch",
+        "syncLivePreviewWithPlan",
+        "focusAndPlayLivePreview",
+        "triggerRustPrefetchWindow",
+        "quik_smooth",
+        "set_stabilize",
         "/api/plan/undo",
         "/api/plan/redo",
         "undoPlan",

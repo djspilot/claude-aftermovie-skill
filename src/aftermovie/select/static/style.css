@@ -1256,3 +1256,168 @@ main {
   font-size: 11px;
   padding: 4px 8px;
 }
+
+/* ---- v0.9.0 Rust Editor Studio additions ---- */
+.title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+}
+.engine-badge.hidden { display: none; }
+.engine-badge.is-rust {
+  background: rgba(255, 136, 64, 0.16);
+  border-color: rgba(255, 146, 72, 0.7);
+  color: #ffa657;
+}
+
+/* Smart badges on Clip Grid cards */
+.cell-badges {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  right: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  pointer-events: none;
+  z-index: 2;
+}
+.cell-meta-pill {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(14, 15, 18, 0.84);
+  color: var(--fg);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.cell-meta-pill.pill-hilight { color: #ffd460; border-color: rgba(255, 212, 96, 0.45); }
+.cell-meta-pill.pill-face { color: #7ee787; border-color: rgba(126, 231, 135, 0.4); }
+.cell-meta-pill.pill-hdr { color: #c9a0ff; border-color: rgba(201, 160, 255, 0.45); }
+.cell-meta-pill.pill-plan {
+  background: rgba(78, 161, 255, 0.9);
+  color: #0b1220;
+  border-color: rgba(78, 161, 255, 1);
+}
+.pref-btn.pref-add-plan {
+  background: rgba(78, 161, 255, 0.88);
+  border-color: rgba(78, 161, 255, 1);
+  color: #0b1220;
+  font-weight: 700;
+  font-size: 10px;
+}
+.pref-btn.pref-add-plan:hover {
+  background: #77b8ff;
+}
+.pref-btn.hidden { display: none; }
+
+/* Titles & Chapters inline editor strip */
+.plan-titles-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.plan-titles-bar.hidden { display: none; }
+.title-input-ctrl { flex: 1 1 150px; }
+.title-input-ctrl input[type="text"] {
+  width: 100%;
+  min-width: 110px;
+  font-size: 12px;
+}
+
+/* Plan timeline smart badges & sync-play highlight */
+.plan-transition.kind-fadeblack {
+  background: rgba(45, 48, 58, 0.94);
+  color: #e7e9ee;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.plan-reason.pill-day {
+  background: rgba(78, 161, 255, 0.22);
+  border-color: var(--accent);
+  color: #9ecbff;
+  font-weight: 700;
+}
+.plan-reason.pill-spotlight {
+  background: rgba(126, 231, 135, 0.16);
+  border-color: rgba(126, 231, 135, 0.5);
+  color: #7ee787;
+}
+.plan-reason.pill-jcut {
+  background: rgba(201, 160, 255, 0.16);
+  border-color: rgba(201, 160, 255, 0.45);
+  color: #d6b6ff;
+}
+.plan-reason.pill-drop {
+  background: rgba(255, 77, 94, 0.2);
+  border-color: rgba(255, 77, 94, 0.55);
+  color: #ff99a2;
+  font-weight: 600;
+}
+.plan-tile.is-playing {
+  border-color: #3dd68c;
+  box-shadow: 0 0 0 2px rgba(61, 214, 140, 0.45);
+}
+
+/* Plan Inspector mini-videoplayer & cut actions */
+.inspector-player-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.inspector-video {
+  width: 100%;
+  max-height: 220px;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: #000;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+.inspector-cut-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inspector-cut-actions .btn {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.inspector-cut-actions .btn.active {
+  background: rgba(78, 161, 255, 0.22);
+  border-color: var(--accent);
+  color: #9ecbff;
+}
+
+/* Multi-aspect extra outputs in render modal */
+.modal-extra-outputs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.modal-extra-outputs.hidden { display: none; }
+.modal-extra-outputs .path {
+  font-size: 11px;
+  padding: 5px 8px;
+}

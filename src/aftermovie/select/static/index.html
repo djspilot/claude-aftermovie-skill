@@ -4,12 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aftermovie — pick your clips</title>
-  <link rel="stylesheet" href="style.css?v=10">
+  <link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-primary">
-      <h1 class="title">Aftermovie</h1>
+      <div class="title-group">
+        <h1 class="title">Aftermovie</h1>
+        <span id="engine-badge" class="engine-badge hidden" title="Active editor server engine"></span>
+      </div>
       <div class="toolbar" role="toolbar" aria-label="Render controls">
         <label class="ctrl length-ctrl">
           <span>Length</span>
@@ -275,6 +278,7 @@
         <button class="filter-pill" data-filter="live_photo" type="button">Live Photos</button>
         <button class="filter-pill" data-filter="favorited" type="button">★ Favorites</button>
         <button class="filter-pill" data-filter="banned" type="button">⛔ Banned</button>
+        <button class="filter-pill" data-filter="not_in_plan" type="button">Not in plan</button>
       </div>
       <input id="grid-search" class="grid-search" type="search"
              placeholder="Search filenames…" aria-label="Search clip filenames">
@@ -295,11 +299,39 @@
           <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
         </div>
         <div class="plan-header-actions">
+          <button id="plan-undo-btn" class="btn ghost hidden" type="button" disabled
+                  title="Undo last plan edit (⌘Z / Ctrl+Z)">↩ Undo</button>
+          <button id="plan-redo-btn" class="btn ghost hidden" type="button" disabled
+                  title="Redo plan edit (⌘⇧Z / Ctrl+Shift+Z)">↪ Redo</button>
+          <label id="plan-multi-aspect-wrap" class="check hidden"
+                 title="Export both 16:9 landscape and 9:16 vertical Reel in one render">
+            <input id="plan-multi-aspect" type="checkbox">
+            <span>16:9 + 9:16</span>
+          </label>
           <button id="plan-preview-btn" class="btn secondary hidden" type="button"
                   title="Render a fast preview of this exact plan">⚡ Preview Plan</button>
           <button id="plan-render-btn" class="btn primary hidden" type="button"
                   title="Render the final MP4 from this exact plan">▶ Render Plan</button>
         </div>
+      </div>
+      <div id="plan-titles-bar" class="plan-titles-bar hidden" aria-label="Titles and chapters">
+        <label class="ctrl title-input-ctrl">
+          <span>Title</span>
+          <input id="plan-title-text" type="text" placeholder="Opening title" aria-label="Opening title">
+        </label>
+        <label class="ctrl title-input-ctrl">
+          <span>Subtitle</span>
+          <input id="plan-title-sub" type="text" placeholder="Subtitle / dates" aria-label="Opening subtitle">
+        </label>
+        <label class="ctrl title-input-ctrl">
+          <span>Outro</span>
+          <input id="plan-outro-text" type="text" placeholder="Outro text (optional)" aria-label="Outro text">
+        </label>
+        <label class="check">
+          <input id="plan-chapters-check" type="checkbox">
+          <span>Day chapters</span>
+        </label>
+        <button id="plan-apply-titles-btn" class="btn ghost" type="button">Apply titles</button>
       </div>
       <div id="plan-empty" class="plan-empty hidden">Click <strong>✨ Generate Plan</strong> (or Render once) to inspect and steer the timeline.</div>
       <div id="plan-timeline" class="plan-timeline" role="list" aria-label="Plan entries"></div>
@@ -332,6 +364,7 @@
         <video id="modal-video" class="modal-video hidden" controls playsinline></video>
         <p>Output:</p>
         <code id="modal-path" class="path"></code>
+        <div id="modal-extra-outputs" class="modal-extra-outputs hidden"></div>
         <div class="modal-actions">
           <button id="copy-path" class="btn ghost" type="button">Copy path</button>
           <a id="reveal-link" class="btn ghost" href="#" target="_blank" rel="noopener">Open file URL</a>
@@ -350,9 +383,13 @@
       <div class="thumb-wrap" tabindex="0" role="button" aria-pressed="true">
         <img class="thumb" alt="" loading="lazy">
         <span class="badge"></span>
+        <div class="cell-badges" aria-label="Clip metadata"></div>
         <span class="x-overlay" aria-hidden="true">✕</span>
       </div>
       <div class="pref-controls" aria-label="Preferences">
+        <button class="pref-btn pref-add-plan hidden" type="button"
+                aria-label="Add clip to plan"
+                title="Insert this clip into the active plan">+ Plan</button>
         <button class="pref-btn pref-fav" type="button"
                 aria-label="Favorite this clip" aria-pressed="false"
                 title="Favorite — boosts this clip in scoring">★</button>
@@ -387,6 +424,6 @@
     </div>
   </template>
 
-  <script src="app.js?v=10" defer></script>
+  <script src="app.js?v=11" defer></script>
 </body>
 </html>

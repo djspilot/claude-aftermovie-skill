@@ -380,6 +380,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="HTTP port to bind locally (default: 8765).")
     psl.add_argument("--no-open", dest="no_open", action="store_true",
                      help="Don't auto-open the browser to the server URL.")
+    psl.add_argument("--engine", choices=("auto", "rust", "python"), default="auto",
+                     help="Editor HTTP engine: auto (use Rust binary if built, else Python), "
+                          "rust (require native Rust server), or python (stdlib only).")
     psl.set_defaults(func=cmd_select)
 
     pi = sub.add_parser(
@@ -544,7 +547,8 @@ def cmd_select(args: argparse.Namespace) -> None:
     except Exception:
         pass  # ICC is optional; don't block the GUI on a broken adapter
     run_server(clips, port=args.port, song=song,
-               open_browser=not args.no_open)
+               open_browser=not args.no_open,
+               engine=getattr(args, "engine", "auto"))
 
 
 def cmd_import(args: argparse.Namespace) -> None:

@@ -72,3 +72,27 @@ jobs:
 
       - name: Run Playwright E2E tests
         run: pytest -q tests/test_select_e2e_playwright.py
+
+  rust-editor:
+    name: Rust Editor Server (cargo test + clippy + release)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Rust unit tests
+        working-directory: rust/aftermovie-editor
+        run: cargo test
+
+      - name: Run clippy
+        working-directory: rust/aftermovie-editor
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        working-directory: rust/aftermovie-editor
+        run: cargo build --release

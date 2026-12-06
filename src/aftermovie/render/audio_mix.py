@@ -81,7 +81,7 @@ def music_spotlight_dip_filter(
             f"+(between(t,{s:.3f},{e:.3f})*{atten:.3f})"
             f"+(between(t,{e:.3f},{e_out:.3f})*{atten:.3f}*(1-(t-{e:.3f})/{r:.3f})))"
         )
-    expr = f"1-min({atten:.3f},{'+'.join(terms)})"
+    expr = f"if(isnan(t),1,1-min({atten:.3f},{'+'.join(terms)}))"
     return f"volume='{expr}':eval=frame"
 
 

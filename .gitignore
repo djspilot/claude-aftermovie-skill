@@ -38,3 +38,6 @@ catalog.json
 !tests/fixtures/*.mp4
 !tests/fixtures/*.wav
 !tests/fixtures/*.mov
+
+# Rust build artifacts
+rust/**/target/

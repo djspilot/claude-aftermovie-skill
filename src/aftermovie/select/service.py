@@ -95,6 +95,11 @@ class SourceRow:
     selected: bool
     captured_at: float | None
     size_bytes: int | None
+    has_hilight: bool = False
+    has_face: bool = False
+    is_hdr: bool = False
+    duration_s: float | None = None
+    in_plan: bool = False
 
 
 @dataclass
@@ -133,6 +138,7 @@ class RenderJob:
     cache_hit: bool = False
     is_preview: bool = False
     cancelled: bool = False
+    extra_outputs: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
@@ -421,8 +427,13 @@ def _run_render_plan_job(
     plan: dict[str, Any],
     output: Path | None,
     preview: bool,
+    aspects: list[str] | None = None,
 ) -> None:
-    """Worker thread: render a pre-built (possibly user-edited) Plan dict."""
+    """Worker thread: render a pre-built (possibly user-edited) Plan dict.
+
+    Supports optional multi-aspect export (`aspects=["16:9", "9:16"]`) from the
+    same edited plan, recording additional outputs in `job.extra_outputs`.
+    """
     import copy
     import os
     import tempfile
@@ -432,6 +443,7 @@ def _run_render_plan_job(
         AutoOpts,
         PREVIEW_FPS,
         _PREVIEW_RES_BY_ASPECT,
+        _aspect_resolution,
         run_render_only,
     )
 
@@ -508,11 +520,33 @@ def _run_render_plan_job(
             job.stage = "prerender"
             job.progress_percent = _STAGE_CUMULATIVE["prerender"]
 
+        target_aspects = [a.strip() for a in (aspects or []) if a and a.strip()]
+        if not target_aspects:
+            target_aspects = [str(render_plan.get("aspect") or "16:9")]
+
+        rendered_paths: list[Path] = []
         with tempfile.TemporaryDirectory(prefix="aftermovie_plan_render_") as tmpdir:
-            plan_file = Path(tmpdir) / "plan.json"
-            plan_file.write_text(json.dumps(render_plan, indent=2))
             opts = AutoOpts(reveal=False, preview=bool(preview))
-            result_path = run_render_only(plan_file, out_path, opts, progress_cb=_on_progress)
+            base_res = str(plan.get("resolution") or "1920x1080")
+            for idx_a, asp in enumerate(target_aspects):
+                a_plan = copy.deepcopy(render_plan)
+                a_plan["aspect"] = asp
+                if preview:
+                    a_plan["resolution"] = _PREVIEW_RES_BY_ASPECT.get(asp, "854x480")
+                else:
+                    a_plan["resolution"] = _aspect_resolution(asp, base_res)
+                plan_file = Path(tmpdir) / f"plan_{idx_a}.json"
+                plan_file.write_text(json.dumps(a_plan, indent=2))
+                if len(target_aspects) == 1:
+                    asp_out = out_path
+                else:
+                    tag = asp.replace(":", "x")
+                    asp_out = out_path.with_name(f"{out_path.stem}-{tag}{out_path.suffix}")
+                res_p = run_render_only(plan_file, asp_out, opts, progress_cb=_on_progress)
+                rendered_paths.append(res_p)
+
+        result_path = rendered_paths[0]
+        extra_paths = [str(p) for p in rendered_paths[1:]]
 
         with job._lock:
             if job.cancelled:
@@ -521,6 +555,7 @@ def _run_render_plan_job(
                 job.current_ffmpeg_pid = None
                 return
             job.output_path = str(result_path)
+            job.extra_outputs = extra_paths
             job.cpu_seconds_used += _sample_cpu_delta()
             job.stage = "done"
             job.progress_percent = 100.0
@@ -732,6 +767,10 @@ class SelectionService:
         # eliminating the O(N²) rglob+ffprobe storm on thumbnail cache misses.
         self._thumb_index: dict[str, Path] = {}
         self._thumb_index_lock = threading.Lock()
+        # In-memory plan Undo/Redo history (up to 30 snapshots).
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._history_lock = threading.Lock()
 
     # ---- source discovery ----
 
@@ -783,6 +822,30 @@ class SelectionService:
         video_exts_ci = {e.lower() for e in VIDEO_EXTS}
         still_exts_ci = {".heic", ".heif", ".jpg", ".jpeg", ".png"}
 
+        # Enrich rows with cached catalog badges (HiLights, faces, duration) and
+        # whether each clip is currently used in the active plan — zero ffmpeg calls.
+        cat_by_path: dict[str, dict[str, Any]] = {}
+        try:
+            from aftermovie.repos import catalog_repo
+            cached_cat = catalog_repo.get(folder)
+            if isinstance(cached_cat, dict):
+                for c in cached_cat.get("clips") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    for key_p in (c.get("path"), c.get("origin_still")):
+                        if isinstance(key_p, str) and key_p:
+                            cat_by_path[key_p] = c
+        except Exception:
+            pass
+        plan_sources: set[str] = set()
+        cur_plan = self._active_plan or self.latest_plan()
+        if isinstance(cur_plan, dict):
+            for ent in cur_plan.get("entries") or []:
+                if isinstance(ent, dict):
+                    for key_p in (ent.get("source"), ent.get("origin_still")):
+                        if isinstance(key_p, str) and key_p:
+                            plan_sources.add(key_p)
+
         rows: list[SourceRow] = []
         seen_paths: set[str] = set()
         new_thumb_index: dict[str, Path] = {}
@@ -814,6 +877,10 @@ class SelectionService:
                 key = thumb_cache_key(resolved)
                 new_thumb_index[key] = resolved
                 thumb_url = f"/thumbs/{key}.jpg"
+                c_meta = cat_by_path.get(abs_p) or {}
+                has_hilight = bool(c_meta.get("hilight_tags_ms"))
+                has_face = any(bool(f) for f in (c_meta.get("face_bboxes") or []))
+                dur_val = c_meta.get("duration_s")
                 rows.append(SourceRow(
                     path=abs_p,
                     name=p.name,
@@ -822,6 +889,11 @@ class SelectionService:
                     selected=(abs_p not in excluded),
                     captured_at=captured,
                     size_bytes=size_b,
+                    has_hilight=has_hilight,
+                    has_face=has_face,
+                    is_hdr=bool(c_meta.get("is_hdr", False)),
+                    duration_s=float(dur_val) if isinstance(dur_val, (int, float)) else None,
+                    in_plan=(abs_p in plan_sources),
                 ))
                 seen_paths.add(abs_p)
 
@@ -994,6 +1066,7 @@ class SelectionService:
                 "cpu_seconds_used": job.cpu_seconds_used,
                 "cache_hit": job.cache_hit,
                 "is_preview": job.is_preview,
+                "extra_outputs": list(job.extra_outputs),
             }
 
     def cancel_render(self, job_id: str) -> bool:
@@ -1065,6 +1138,51 @@ class SelectionService:
         self._active_plan = plan
         return {"plan": plan, "cache_hit": cache_hit}
 
+    def history_state(self) -> dict[str, bool]:
+        with self._history_lock:
+            return {
+                "can_undo": len(self._undo_stack) > 0,
+                "can_redo": len(self._redo_stack) > 0,
+            }
+
+    def _persist_plan(self, updated: dict[str, Any]) -> dict[str, Any]:
+        from aftermovie.repos import catalog_repo, plan_repo
+
+        cid = catalog_repo.id_for(self.clips_root)
+        tag = updated.setdefault("_aftermovie", {})
+        tag["catalog_id"] = cid
+        pid = tag.get("plan_id") or updated.get("plan_id") or f"edited-{uuid.uuid4().hex[:8]}"
+        tag["plan_id"] = pid
+        plan_repo.save_raw(pid, updated)
+        self._active_plan = updated
+        return updated
+
+    def undo_plan(self) -> dict[str, Any]:
+        """Restore the previous plan snapshot from the undo stack."""
+        import copy
+
+        with self._history_lock:
+            if not self._undo_stack:
+                raise ValueError("Nothing to undo.")
+            cur = self._active_plan or self.latest_plan()
+            if cur is not None:
+                self._redo_stack.append(copy.deepcopy(cur))
+            prev = self._undo_stack.pop()
+        return self._persist_plan(prev)
+
+    def redo_plan(self) -> dict[str, Any]:
+        """Re-apply the last undone plan snapshot."""
+        import copy
+
+        with self._history_lock:
+            if not self._redo_stack:
+                raise ValueError("Nothing to redo.")
+            cur = self._active_plan or self.latest_plan()
+            if cur is not None:
+                self._undo_stack.append(copy.deepcopy(cur))
+            nxt = self._redo_stack.pop()
+        return self._persist_plan(nxt)
+
     def edit_plan(self, ops: list[dict[str, Any]]) -> dict[str, Any]:
         """Apply edit operations to the latest Plan for this folder and persist it.
 
@@ -1074,14 +1192,46 @@ class SelectionService:
           - `{op: "pin_toggle", index}`
           - `{op: "set_transition", index, kind, duration_s?}`
           - `{op: "exclude_source", source}`
+          - `{op: "slip", index, delta_s}` — nudge source window `[start_s, end_s]`
+          - `{op: "set_speed", index, speed}` — toggle 1.0x vs 0.5x slow-mo
+          - `{op: "toggle_spotlight", index}` — toggle hero -5 dB audio dip
+          - `{op: "swap", index}` — swap cut with next best alternative from catalog
+          - `{op: "insert_clip", source, at_index?}` — insert a source clip into plan
+          - `{op: "set_titles", title_text?, subtitle?, chapters?, outro_text?}`
         """
         import copy
-        from aftermovie.repos import catalog_repo, plan_repo
+        from aftermovie.repos import catalog_repo
 
         plan = self.latest_plan() or self._active_plan
         if plan is None:
             raise ValueError("No plan exists yet — generate a plan first.")
-        entries = copy.deepcopy(plan.get("entries") or [])
+
+        # Snapshot pre-edit state for Undo (capped at 30 entries).
+        with self._history_lock:
+            self._undo_stack.append(copy.deepcopy(plan))
+            if len(self._undo_stack) > 30:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+
+        updated = copy.deepcopy(plan)
+        entries = list(updated.get("entries") or [])
+
+        # Lazy cached catalog lookup for slip bounds, swap alternatives & insert_clip.
+        _cat_cache: dict[str, Any] = {"loaded": False, "catalog": None, "by_path": {}}
+
+        def _catalog_map() -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
+            if not _cat_cache["loaded"]:
+                _cat_cache["loaded"] = True
+                cat = catalog_repo.get(self.clips_root)
+                _cat_cache["catalog"] = cat
+                if isinstance(cat, dict):
+                    for c in cat.get("clips") or []:
+                        if isinstance(c, dict):
+                            if c.get("path"):
+                                _cat_cache["by_path"][str(c["path"])] = c
+                            if c.get("origin_still"):
+                                _cat_cache["by_path"][str(c["origin_still"])] = c
+            return _cat_cache["catalog"], _cat_cache["by_path"]
 
         for op in ops:
             if not isinstance(op, dict):
@@ -1116,6 +1266,166 @@ class SelectionService:
                 if t_kind == "whip":
                     tr["direction"] = str(op.get("direction") or "wipeleft")
                 entries[idx]["transition_in"] = tr
+            elif kind == "slip":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                delta_s = float(op.get("delta_s", 0.0))
+                ent = entries[idx]
+                s0 = float(ent.get("start_s", 0.0))
+                s1 = float(ent.get("end_s", s0 + 1.5))
+                span = max(0.25, s1 - s0)
+                _, by_path = _catalog_map()
+                clip_info = by_path.get(str(ent.get("source") or "")) or {}
+                max_dur = float(clip_info.get("duration_s") or max(s1 + max(0.0, delta_s), s1))
+                new_s0 = max(0.0, min(s0 + delta_s, max(0.0, max_dur - span)))
+                ent["start_s"] = round(new_s0, 3)
+                ent["end_s"] = round(min(max_dur, new_s0 + span), 3)
+            elif kind == "set_speed":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                spd = max(0.25, min(2.0, float(op.get("speed", 1.0))))
+                ent = entries[idx]
+                ent["speed"] = spd
+                ent["speed_start"] = spd
+                ent["speed_end"] = spd
+                out_d = float(ent.get("out_duration_s") or 1.5)
+                s0 = float(ent.get("start_s", 0.0))
+                ent["end_s"] = round(s0 + out_d * spd, 3)
+            elif kind == "toggle_spotlight":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                entries[idx]["audio_spotlight"] = not bool(entries[idx].get("audio_spotlight", False))
+            elif kind == "swap":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                ent = entries[idx]
+                cat, by_path = _catalog_map()
+                used_srcs = {str(e.get("source")) for e in entries}
+                alt_clip: dict[str, Any] | None = None
+                if isinstance(cat, dict) and cat.get("clips"):
+                    # Prefer an unused clip from the catalog, then any different clip.
+                    unused = [
+                        c for c in cat["clips"]
+                        if isinstance(c, dict) and str(c.get("path")) not in used_srcs
+                        and float(c.get("duration_s") or 0.0) >= 0.6
+                    ]
+                    pool = unused or [
+                        c for c in cat["clips"]
+                        if isinstance(c, dict) and str(c.get("path")) != str(ent.get("source"))
+                        and float(c.get("duration_s") or 0.0) >= 0.6
+                    ]
+                    if pool:
+                        # Score quick peak from motion/hilights/favorites; cycle via swap_rank.
+                        rank_idx = int(ent.get("_swap_rank", 0))
+                        pool.sort(
+                            key=lambda c: (
+                                10.0 if c.get("hilight_tags_ms") else 0.0
+                            ) + max((float(v) for v in (c.get("motion_energy") or [0.0])), default=0.0),
+                            reverse=True,
+                        )
+                        alt_clip = pool[rank_idx % len(pool)]
+                if alt_clip is None:
+                    # Fallback when no catalog on disk: scan folder sources directly.
+                    folder_rows = self.list_sources()
+                    alt_rows = [r for r in folder_rows if r.selected and r.path not in used_srcs]
+                    if not alt_rows:
+                        alt_rows = [r for r in folder_rows if r.selected and r.path != ent.get("source")]
+                    if not alt_rows:
+                        raise ValueError("No alternative clips available to swap.")
+                    rank_idx = int(ent.get("_swap_rank", 0))
+                    chosen = alt_rows[rank_idx % len(alt_rows)]
+                    alt_clip = {"path": chosen.path, "duration_s": chosen.duration_s or 2.5}
+                out_d = float(ent.get("out_duration_s") or 1.5)
+                alt_dur = float(alt_clip.get("duration_s") or out_d)
+                new_ent = copy.deepcopy(ent)
+                new_ent["source"] = str(alt_clip["path"])
+                new_ent["start_s"] = 0.0
+                new_ent["end_s"] = round(min(alt_dur, out_d), 3)
+                new_ent["speed"] = 1.0
+                new_ent["speed_start"] = 1.0
+                new_ent["speed_end"] = 1.0
+                new_ent["reasons"] = ["user_swapped"]
+                new_ent["components"] = {}
+                new_ent["_swap_rank"] = int(ent.get("_swap_rank", 0)) + 1
+                if alt_clip.get("origin_still"):
+                    new_ent["origin_still"] = alt_clip["origin_still"]
+                else:
+                    new_ent.pop("origin_still", None)
+                if alt_clip.get("width"):
+                    new_ent["source_width"] = int(alt_clip["width"])
+                if alt_clip.get("height"):
+                    new_ent["source_height"] = int(alt_clip["height"])
+                if alt_clip.get("captured_at"):
+                    new_ent["captured_at"] = alt_clip["captured_at"]
+                entries[idx] = new_ent
+            elif kind == "insert_clip":
+                src = str(op.get("source") or "").strip()
+                if not src:
+                    raise ValueError("insert_clip requires 'source'")
+                _, by_path = _catalog_map()
+                clip_info = by_path.get(src) or {}
+                src_path = str(clip_info.get("path") or src)
+                dur_s = float(clip_info.get("duration_s") or 2.0)
+                slot_d = round(min(max(1.2, dur_s), 2.2), 3)
+                new_entry: dict[str, Any] = {
+                    "source": src_path,
+                    "start_s": 0.0,
+                    "end_s": round(min(dur_s, slot_d), 3),
+                    "out_duration_s": slot_d,
+                    "speed": 1.0,
+                    "speed_start": 1.0,
+                    "speed_end": 1.0,
+                    "beat_time_s": 0.0,
+                    "score": 5.0,
+                    "reasons": ["user_added"],
+                    "components": {"user_favorite": 2.0},
+                    "audio_interest": 0.5,
+                    "transition_in": {"kind": "crossfade", "duration_s": 0.3},
+                    "source_width": int(clip_info.get("width") or 1920),
+                    "source_height": int(clip_info.get("height") or 1080),
+                }
+                if clip_info.get("origin_still"):
+                    new_entry["origin_still"] = clip_info["origin_still"]
+                if clip_info.get("captured_at"):
+                    new_entry["captured_at"] = clip_info["captured_at"]
+                at_idx = op.get("at_index")
+                if at_idx is None:
+                    entries.append(new_entry)
+                else:
+                    pos = max(0, min(len(entries), int(at_idx)))
+                    entries.insert(pos, new_entry)
+            elif kind == "set_titles":
+                from aftermovie.render.titles import auto_chapter_titles
+
+                new_titles: list[dict[str, Any]] = []
+                title_text = str(op.get("title_text") or "").strip()
+                subtitle = str(op.get("subtitle") or "").strip()
+                if title_text:
+                    card: dict[str, Any] = {
+                        "kind": "intro",
+                        "text": title_text,
+                        "duration_s": float(op.get("duration_s") or 2.4),
+                    }
+                    if subtitle:
+                        card["subtitle"] = subtitle
+                    new_titles.append(card)
+                if bool(op.get("chapters", False)):
+                    # Clear old chapter_start markers before recomputing.
+                    for ent in entries:
+                        ent.pop("chapter_start", None)
+                    new_titles.extend(auto_chapter_titles(entries))
+                outro_text = str(op.get("outro_text") or "").strip()
+                if outro_text:
+                    new_titles.append({
+                        "kind": "outro",
+                        "text": outro_text,
+                        "duration_s": 2.0,
+                    })
+                updated["titles"] = new_titles
             elif kind == "exclude_source":
                 src = str(op.get("source") or "")
                 entries = [
@@ -1125,30 +1435,27 @@ class SelectionService:
             else:
                 raise ValueError(f"unknown plan edit op: {kind}")
 
-        # Recompute monotonic beat times + outro fade on the final entry.
+        # Recompute monotonic beat times + opening breath / outro fade.
         t_cursor = 0.0
         for idx, e in enumerate(entries):
             e["beat_time_s"] = round(t_cursor, 4)
             dur = float(e.get("out_duration_s") or 1.5)
             t_cursor += dur
-            if idx == 0 and isinstance(e.get("transition_in"), dict):
-                e["transition_in"] = {"kind": "cut", "duration_s": 0.0}
+            if idx == 0:
+                if isinstance(e.get("transition_in"), dict):
+                    e["transition_in"] = {"kind": "cut", "duration_s": 0.0}
+                if dur >= 0.8:
+                    e["fade_in_s"] = round(min(0.45, dur * 0.25), 3)
+            else:
+                e.pop("fade_in_s", None)
             if idx == len(entries) - 1:
                 e["fade_out_s"] = round(min(1.0, dur * 0.6), 3)
             else:
                 e.pop("fade_out_s", None)
 
-        updated = copy.deepcopy(plan)
         updated["entries"] = entries
         updated["target_length_s"] = round(t_cursor, 2)
-        cid = catalog_repo.id_for(self.clips_root)
-        tag = updated.setdefault("_aftermovie", {})
-        tag["catalog_id"] = cid
-        pid = tag.get("plan_id") or updated.get("plan_id") or f"edited-{uuid.uuid4().hex[:8]}"
-        tag["plan_id"] = pid
-        plan_repo.save_raw(pid, updated)
-        self._active_plan = updated
-        return updated
+        return self._persist_plan(updated)
 
     def start_render_plan(self, body: dict[str, Any]) -> RenderJob:
         """Render the latest (possibly edited) Plan directly without re-scoring."""
@@ -1159,13 +1466,18 @@ class SelectionService:
         if isinstance(body.get("output"), str) and body["output"]:
             output = Path(body["output"]).expanduser().resolve()
         preview = bool(body.get("preview", False))
+        aspects: list[str] | None = None
+        if isinstance(body.get("aspects"), list):
+            aspects = [str(a).strip() for a in body["aspects"] if str(a).strip()]
+        elif body.get("multi_aspect"):
+            aspects = ["16:9", "9:16"]
 
         job = RenderJob(job_id=str(uuid.uuid4()), is_preview=preview, cache_hit=True)
         with self._jobs_lock:
             self._jobs[job.job_id] = job
         worker = threading.Thread(
             target=_run_render_plan_job,
-            args=(job, self.clips_root, plan, output, preview),
+            args=(job, self.clips_root, plan, output, preview, aspects),
             name=f"render-plan-{job.job_id[:8]}",
             daemon=True,
         )

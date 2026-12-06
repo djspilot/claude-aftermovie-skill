@@ -117,6 +117,25 @@ cfg_out.write_text(json.dumps({
 }, indent=2), encoding="utf-8")
 PYEOF
 
+# ---- Optional Rust editor server (fast native axum/tokio backend) -----------
+RUST_MANIFEST="${SKILL_DIR}/rust/aftermovie-editor/Cargo.toml"
+if [ -f "${RUST_MANIFEST}" ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "    Building native Rust editor server (aftermovie-editor)..."
+    if cargo build --release --manifest-path "${RUST_MANIFEST}" --quiet; then
+      mkdir -p "${DATA_DIR}/bin"
+      cp "${SKILL_DIR}/rust/aftermovie-editor/target/release/aftermovie-editor" \
+         "${DATA_DIR}/bin/aftermovie-editor"
+      chmod +x "${DATA_DIR}/bin/aftermovie-editor"
+      echo "    Rust UI:  ${DATA_DIR}/bin/aftermovie-editor (ready)"
+    else
+      echo "    ! Rust editor build failed — aftermovie select will use the Python server."
+    fi
+  else
+    echo "    Rust UI:  cargo not found (optional — install rustup for native Rust editor speed)"
+  fi
+fi
+
 # ---- self-check --------------------------------------------------------------
 echo ""
 "${VENV}/bin/aftermovie" doctor

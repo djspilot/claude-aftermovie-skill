@@ -29,6 +29,8 @@
   let activeFilter = "all";
   let searchQuery = "";
   let currentPlan = null;
+  const inPlanPaths = new Set();
+  let lastPlayingPlanIdx = -1;
   let inspectedEntryIdx = null;
   let focusedGridIdx = -1;
   let draggedPlanIdx = null;
@@ -37,6 +39,7 @@
   const $ = (sel) => document.querySelector(sel);
 
   const els = {
+    engineBadge: $("#engine-badge"),
     grid: $("#grid"),
     status: $("#status"),
     counter: $("#counter"),
@@ -89,6 +92,7 @@
     modalResult: $("#modal-result"),
     modalVideo: $("#modal-video"),
     modalPath: $("#modal-path"),
+    modalExtraOutputs: $("#modal-extra-outputs"),
     modalCancel: $("#modal-cancel"),
     modalClose: $("#modal-close"),
     copyPath: $("#copy-path"),
@@ -99,8 +103,18 @@
     planTimeline: $("#plan-timeline"),
     planEmpty: $("#plan-empty"),
     planMeta: $("#plan-meta"),
+    planUndoBtn: $("#plan-undo-btn"),
+    planRedoBtn: $("#plan-redo-btn"),
+    planMultiAspectWrap: $("#plan-multi-aspect-wrap"),
+    planMultiAspect: $("#plan-multi-aspect"),
     planPreviewBtn: $("#plan-preview-btn"),
     planRenderBtn: $("#plan-render-btn"),
+    planTitlesBar: $("#plan-titles-bar"),
+    planTitleText: $("#plan-title-text"),
+    planTitleSub: $("#plan-title-sub"),
+    planOutroText: $("#plan-outro-text"),
+    planChaptersCheck: $("#plan-chapters-check"),
+    planApplyTitlesBtn: $("#plan-apply-titles-btn"),
     planTileTemplate: $("#plan-tile-template"),
     planInspector: $("#plan-inspector"),
     inspectorTitle: $("#inspector-title"),
@@ -158,6 +172,23 @@
       throw new Error(detail || `${method} ${url} -> ${res.status}`);
     }
     return res.json();
+  }
+
+  async function loadEngineInfo() {
+    if (!els.engineBadge) return;
+    try {
+      const info = await fetch("/api/engine").then((r) => (r.ok ? r.json() : null));
+      if (!info || !info.engine) return;
+      const isRust = info.engine === "rust";
+      els.engineBadge.textContent = isRust ? "⚡ Rust" : "Python";
+      els.engineBadge.classList.toggle("is-rust", isRust);
+      els.engineBadge.classList.remove("hidden");
+      els.engineBadge.title = isRust
+        ? `Native Rust editor server v${info.version || "0.9.0"} (${info.workers || ""} threads)`
+        : `Python editor server v${info.version || "0.9.0"}`;
+    } catch {
+      // Optional endpoint on older servers.
+    }
   }
 
   async function loadSources() {
@@ -223,12 +254,17 @@
   }
 
   // -------- Grid Rendering & Filtering --------
+  function isSourceInPlan(src) {
+    return inPlanPaths.has(src.path) || (!currentPlan && Boolean(src.in_plan));
+  }
+
   function matchesFilter(src) {
     if (searchQuery && !src.name.toLowerCase().includes(searchQuery)) return false;
     if (activeFilter === "all") return true;
     if (activeFilter === "selected") return !excluded.has(src.path);
     if (activeFilter === "favorited") return favorited.has(src.path);
     if (activeFilter === "banned") return banned.has(src.path);
+    if (activeFilter === "not_in_plan") return !isSourceInPlan(src);
     return src.kind === activeFilter;
   }
 
@@ -246,6 +282,7 @@
     const thumbWrap = node.querySelector(".thumb-wrap");
     const img = node.querySelector(".thumb");
     const badge = node.querySelector(".badge");
+    const badgesWrap = node.querySelector(".cell-badges");
     const name = node.querySelector(".name");
 
     img.src = src.thumb_url;
@@ -256,6 +293,19 @@
     const code = KIND_BADGE[src.kind] || "?";
     badge.textContent = code;
     badge.classList.add(`kind-${code}`);
+
+    if (badgesWrap) {
+      const addPill = (text, cls) => {
+        const sp = document.createElement("span");
+        sp.className = `cell-meta-pill ${cls}`;
+        sp.textContent = text;
+        badgesWrap.appendChild(sp);
+      };
+      if (isSourceInPlan(src)) addPill("✓ Plan", "pill-plan");
+      if (src.has_hilight) addPill("★ HiLight", "pill-hilight");
+      if (src.has_face) addPill("🙂 Face", "pill-face");
+      if (src.is_hdr) addPill("HDR", "pill-hdr");
+    }
 
     const isSelected = !excluded.has(src.path);
     setCellSelected(node, isSelected);
@@ -268,6 +318,23 @@
         toggle(node, src.path);
       }
     });
+
+    const addPlanBtn = node.querySelector(".pref-add-plan");
+    if (addPlanBtn) {
+      addPlanBtn.classList.toggle("hidden", !currentPlan);
+      addPlanBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!currentPlan) {
+          toast("Generate a plan first.", "error");
+          return;
+        }
+        const insertAt = inspectedEntryIdx != null ? inspectedEntryIdx + 1 : null;
+        const op = { op: "insert_clip", source: src.path };
+        if (insertAt != null) op.at_index = insertAt;
+        editPlan([op], insertAt != null ? insertAt : extractPlanEntries(currentPlan).length);
+        toast(`Added ${src.name} to plan`, "ok");
+      });
+    }
 
     const favBtn = node.querySelector(".pref-fav");
     const banBtn = node.querySelector(".pref-ban");
@@ -443,8 +510,11 @@
       toast("Generate a plan first.", "error");
       return;
     }
-    const label = `POST /api/render-plan  ${isPreview ? "preview=true" : "final"}  entries=${extractPlanEntries(currentPlan).length}`;
-    await launchRenderJob("/api/render-plan", { preview: !!isPreview }, isPreview, label);
+    const multiAspect = !isPreview && Boolean(els.planMultiAspect && els.planMultiAspect.checked);
+    const payload = { preview: !!isPreview };
+    if (multiAspect) payload.multi_aspect = true;
+    const label = `POST /api/render-plan  ${isPreview ? "preview=true" : "final"}${multiAspect ? "  aspects=16:9+9:16" : ""}  entries=${extractPlanEntries(currentPlan).length}`;
+    await launchRenderJob("/api/render-plan", payload, isPreview, label);
   }
 
   async function launchRenderJob(endpoint, body, isPreview, summaryLine) {
@@ -597,7 +667,7 @@
         finalizeProgressBar();
         currentJobRunning = false;
         if (els.modalCancel) els.modalCancel.classList.add("hidden");
-        showResult(s.output_path || "", currentJobId, !!s.is_preview);
+        showResult(s.output_path || "", currentJobId, !!s.is_preview, s.extra_outputs || []);
         setRenderButtonsDisabled(false);
         hidePreviewStatus();
         loadPlan();
@@ -727,10 +797,27 @@
     }
   }
 
-  function showResult(outputPath, jobId, isPreview) {
+  function showResult(outputPath, jobId, isPreview, extraOutputs = []) {
     if (!outputPath) return;
     els.modalPath.textContent = outputPath;
     els.revealLink.href = `file://${encodeURI(outputPath)}`;
+    if (els.modalExtraOutputs) {
+      els.modalExtraOutputs.replaceChildren();
+      if (Array.isArray(extraOutputs) && extraOutputs.length) {
+        const lbl = document.createElement("p");
+        lbl.textContent = "Additional aspect outputs:";
+        els.modalExtraOutputs.appendChild(lbl);
+        for (const p of extraOutputs) {
+          const code = document.createElement("code");
+          code.className = "path";
+          code.textContent = String(p);
+          els.modalExtraOutputs.appendChild(code);
+        }
+        els.modalExtraOutputs.classList.remove("hidden");
+      } else {
+        els.modalExtraOutputs.classList.add("hidden");
+      }
+    }
     if (els.modalVideo && jobId) {
       els.modalVideo.src = `/api/media/output/${encodeURIComponent(jobId)}?t=${Date.now()}`;
       els.modalVideo.classList.remove("hidden");
@@ -783,6 +870,8 @@
 
   function showPlanEmpty() {
     currentPlan = null;
+    inPlanPaths.clear();
+    lastPlayingPlanIdx = -1;
     inspectedEntryIdx = null;
     els.planPanel.classList.remove("hidden");
     els.planTimeline.replaceChildren();
@@ -791,18 +880,86 @@
     if (els.planInspector) els.planInspector.classList.add("hidden");
     if (els.planPreviewBtn) els.planPreviewBtn.classList.add("hidden");
     if (els.planRenderBtn) els.planRenderBtn.classList.add("hidden");
+    if (els.planUndoBtn) els.planUndoBtn.classList.add("hidden");
+    if (els.planRedoBtn) els.planRedoBtn.classList.add("hidden");
+    if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.add("hidden");
+    if (els.planTitlesBar) els.planTitlesBar.classList.add("hidden");
+    renderGrid();
+  }
+
+  function updateHistoryButtons(plan) {
+    const h = plan && plan._history ? plan._history : null;
+    if (els.planUndoBtn) {
+      els.planUndoBtn.classList.remove("hidden");
+      els.planUndoBtn.disabled = !(h && h.can_undo);
+    }
+    if (els.planRedoBtn) {
+      els.planRedoBtn.classList.remove("hidden");
+      els.planRedoBtn.disabled = !(h && h.can_redo);
+    }
+  }
+
+  function syncTitlesBarFromPlan(plan) {
+    if (!els.planTitlesBar) return;
+    els.planTitlesBar.classList.remove("hidden");
+    const cards = (plan && Array.isArray(plan.titles)) ? plan.titles : [];
+    const intro = cards.find((c) => c && c.kind === "intro") || {};
+    const outro = cards.find((c) => c && c.kind === "outro") || {};
+    const hasChapters = cards.some((c) => c && c.kind === "chapter");
+    if (els.planTitleText) els.planTitleText.value = intro.text || "";
+    if (els.planTitleSub) els.planTitleSub.value = intro.subtitle || "";
+    if (els.planOutroText) els.planOutroText.value = outro.text || "";
+    if (els.planChaptersCheck) els.planChaptersCheck.checked = hasChapters;
+  }
+
+  function mapChapterLabelsByIndex(entries, plan) {
+    const map = new Map();
+    const cards = (plan && Array.isArray(plan.titles))
+      ? plan.titles.filter((c) => c && c.kind === "chapter")
+      : [];
+    if (!cards.length || !entries.length) return map;
+    for (const card of cards) {
+      const at = Number(card.start_s ?? card.at_s ?? NaN);
+      const label = String(card.text || card.title || card.label || "").trim();
+      if (!label || !Number.isFinite(at)) continue;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      let cursor = 0;
+      entries.forEach((e, i) => {
+        const beatT = Number.isFinite(Number(e.beat_time_s)) ? Number(e.beat_time_s) : cursor;
+        const d = Math.abs(beatT - at);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+        cursor += Number(e.out_duration_s) || (Number(e.end_s) - Number(e.start_s)) || 0;
+      });
+      if (!map.has(bestIdx)) map.set(bestIdx, label);
+    }
+    return map;
   }
 
   function renderPlanTimeline(entries, plan) {
     currentPlan = plan || { entries };
+    inPlanPaths.clear();
+    for (const e of entries) {
+      if (e.source) inPlanPaths.add(e.source);
+      if (e.origin_still) inPlanPaths.add(e.origin_still);
+    }
+    lastPlayingPlanIdx = -1;
     els.planPanel.classList.remove("hidden");
     els.planEmpty.classList.add("hidden");
     if (els.planPreviewBtn) els.planPreviewBtn.classList.remove("hidden");
     if (els.planRenderBtn) els.planRenderBtn.classList.remove("hidden");
+    if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.remove("hidden");
+    updateHistoryButtons(currentPlan);
+    syncTitlesBarFromPlan(currentPlan);
+
+    const chapterByIdx = mapChapterLabelsByIndex(entries, currentPlan);
     els.planTimeline.replaceChildren();
     const frag = document.createDocumentFragment();
     entries.forEach((entry, idx) => {
-      frag.appendChild(buildPlanTile(entry, idx, entries.length));
+      frag.appendChild(buildPlanTile(entry, idx, entries.length, chapterByIdx.get(idx) || null));
     });
     els.planTimeline.appendChild(frag);
     const totalDur = entries.reduce(
@@ -814,6 +971,9 @@
     if (plan && plan.target_length_s) bits.push(`target ${Number(plan.target_length_s).toFixed(0)}s`);
     els.planMeta.textContent = bits.join(" · ");
 
+    // Refresh clip grid badges (`✓ Plan` & `+ Plan` buttons) cleanly.
+    if (sources.length) renderGrid();
+
     if (inspectedEntryIdx != null && inspectedEntryIdx < entries.length) {
       openPlanInspector(inspectedEntryIdx);
     } else if (els.planInspector) {
@@ -821,9 +981,10 @@
       els.planInspector.classList.add("hidden");
     }
     if (lastSongInfo) renderSparkline(lastSongInfo);
+    syncPlayingPlanTile();
   }
 
-  function buildPlanTile(entry, idx = 0, total = 1) {
+  function buildPlanTile(entry, idx = 0, total = 1, chapterLabel = null) {
     const node = els.planTileTemplate.content.firstElementChild.cloneNode(true);
     const img = node.querySelector(".plan-thumb");
     const transitionBadge = node.querySelector(".plan-transition");
@@ -870,9 +1031,10 @@
     const s0 = Number(entry.speed_start ?? entry.speed ?? 1);
     const s1 = Number(entry.speed_end ?? entry.speed ?? 1);
     if (speedBadge && (Math.abs(s0 - 1) > 0.05 || Math.abs(s1 - 1) > 0.05)) {
+      const slowPrefix = s0 < 0.85 && s1 < 0.85 ? "🐢 " : "";
       speedBadge.textContent = Math.abs(s0 - s1) > 0.05
-        ? `${s0.toFixed(1)}×→${s1.toFixed(1)}×`
-        : `${s0.toFixed(1)}×`;
+        ? `${slowPrefix}${s0.toFixed(1)}×→${s1.toFixed(1)}×`
+        : `${slowPrefix}${s0.toFixed(1)}×`;
       speedBadge.classList.remove("hidden");
     }
 
@@ -884,12 +1046,25 @@
       transitionBadge.classList.add(`kind-${kind}`);
     }
 
+    const addSmartPill = (text, extraCls = "") => {
+      const pill = document.createElement("span");
+      pill.className = `plan-reason${extraCls ? " " + extraCls : ""}`;
+      pill.textContent = text;
+      reasonsEl.appendChild(pill);
+    };
+    if (chapterLabel) addSmartPill(chapterLabel, "pill-day");
+    if (entry.audio_spotlight || Number(entry.audio_interest || 0) >= 0.7) {
+      addSmartPill("🎙️ Spotlight", "pill-spotlight");
+    }
+    if (Number(entry.audio_lead_in_s || 0) > 0.05) {
+      addSmartPill("🎵 J-cut", "pill-jcut");
+    }
+    if (entry.section === "drop" || entry.drop_punch) {
+      addSmartPill("⚡ Drop", "pill-drop");
+    }
     if (Array.isArray(entry.reasons)) {
       for (const reason of entry.reasons) {
-        const pill = document.createElement("span");
-        pill.className = "plan-reason";
-        pill.textContent = String(reason);
-        reasonsEl.appendChild(pill);
+        addSmartPill(String(reason));
       }
     }
 
@@ -998,6 +1173,48 @@
     }
   }
 
+  async function undoPlan() {
+    if (!currentPlan) return;
+    try {
+      const updated = await api("POST", "/api/plan/undo", {});
+      const entries = extractPlanEntries(updated);
+      if (!entries.length) showPlanEmpty();
+      else renderPlanTimeline(entries, updated);
+      toast("Undid last plan change");
+    } catch (err) {
+      toast(`Undo unavailable: ${err.message}`, "error");
+    }
+  }
+
+  async function redoPlan() {
+    if (!currentPlan) return;
+    try {
+      const updated = await api("POST", "/api/plan/redo", {});
+      const entries = extractPlanEntries(updated);
+      if (!entries.length) showPlanEmpty();
+      else renderPlanTimeline(entries, updated);
+      toast("Redid plan change");
+    } catch (err) {
+      toast(`Redo unavailable: ${err.message}`, "error");
+    }
+  }
+
+  function applyPlanTitles() {
+    if (!currentPlan) return;
+    const titleText = (els.planTitleText && els.planTitleText.value || "").trim();
+    const subtitle = (els.planTitleSub && els.planTitleSub.value || "").trim();
+    const outroText = (els.planOutroText && els.planOutroText.value || "").trim();
+    const chapters = Boolean(els.planChaptersCheck && els.planChaptersCheck.checked);
+    editPlan([{
+      op: "set_titles",
+      title_text: titleText,
+      subtitle,
+      outro_text: outroText,
+      chapters,
+    }], inspectedEntryIdx);
+    toast("Updated plan titles & chapters", "ok");
+  }
+
   function openPlanInspector(idx) {
     if (!currentPlan || !els.planInspector) return;
     const entries = extractPlanEntries(currentPlan);
@@ -1010,15 +1227,95 @@
     }
 
     const displayPath = entry.origin_still || entry.source || "";
+    const startS = Number(entry.start_s || 0);
+    const endS = Number(entry.end_s || startS + Number(entry.out_duration_s || 2));
     els.inspectorTitle.textContent = `#${idx + 1} · ${basename(displayPath)}`;
     els.inspectorSubtitle.textContent =
       `score ${Number(entry.score || 0).toFixed(2)} · `
-      + `source ${Number(entry.start_s || 0).toFixed(1)}s–${Number(entry.end_s || 0).toFixed(1)}s · `
+      + `source ${startS.toFixed(1)}s–${endS.toFixed(1)}s · `
       + `slot ${Number(entry.out_duration_s || 0).toFixed(2)}s`;
 
     els.inspectorBody.replaceChildren();
 
-    // Left column: score component bars ("Why this won?")
+    // Column 1: Looping mini-videoplayer for this exact cut window + direct edit actions
+    const playerCol = document.createElement("div");
+    playerCol.className = "inspector-player-col";
+    const srcPath = entry.source || displayPath;
+    const isStill = Boolean(entry.origin_still) && !String(srcPath).toLowerCase().endsWith(".mp4");
+    if (srcPath && !isStill) {
+      const vid = document.createElement("video");
+      vid.className = "inspector-video";
+      vid.controls = true;
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = "metadata";
+      vid.src = `/api/media/clip?path=${encodeURIComponent(srcPath)}`;
+      vid.addEventListener("loadedmetadata", () => {
+        try {
+          if (Number.isFinite(startS) && startS > 0 && startS < (vid.duration || Infinity)) {
+            vid.currentTime = startS;
+          }
+        } catch {}
+      });
+      vid.addEventListener("timeupdate", () => {
+        if (Number.isFinite(endS) && endS > startS && vid.currentTime >= endS) {
+          try { vid.currentTime = startS; } catch {}
+        }
+      });
+      playerCol.appendChild(vid);
+    } else {
+      const thumb = sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(srcPath) || "";
+      if (thumb) {
+        const img = document.createElement("img");
+        img.className = "inspector-video";
+        img.src = thumb;
+        img.alt = basename(displayPath);
+        playerCol.appendChild(img);
+      }
+    }
+
+    const actRow = document.createElement("div");
+    actRow.className = "inspector-cut-actions";
+    const makeCutBtn = (label, title, onClick, active = false) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `btn ghost${active ? " active" : ""}`;
+      b.textContent = label;
+      b.title = title;
+      b.addEventListener("click", onClick);
+      return b;
+    };
+    actRow.appendChild(makeCutBtn(
+      "◀ -0.5s", "Slip in/out window 0.5s earlier inside this clip",
+      () => editPlan([{ op: "slip", index: idx, delta_s: -0.5 }], idx),
+    ));
+    actRow.appendChild(makeCutBtn(
+      "+0.5s ▶", "Slip in/out window 0.5s later inside this clip",
+      () => editPlan([{ op: "slip", index: idx, delta_s: 0.5 }], idx),
+    ));
+    const curSpeed = Number(entry.speed_start ?? entry.speed ?? 1);
+    const isSlow = curSpeed < 0.85;
+    actRow.appendChild(makeCutBtn(
+      isSlow ? "🐢 0.5×" : "1× Speed",
+      "Toggle half-speed slow motion (0.5× ↔ 1.0×)",
+      () => editPlan([{ op: "set_speed", index: idx, speed: isSlow ? 1.0 : 0.5 }], idx),
+      isSlow,
+    ));
+    const isSpot = Boolean(entry.audio_spotlight);
+    actRow.appendChild(makeCutBtn(
+      "🎙️ Spotlight",
+      "Toggle Audio Spotlight (ducks music so clip audio shines)",
+      () => editPlan([{ op: "toggle_spotlight", index: idx }], idx),
+      isSpot,
+    ));
+    actRow.appendChild(makeCutBtn(
+      "🔀 Swap shot",
+      "Replace this cut with the next best unused clip",
+      () => editPlan([{ op: "swap", index: idx }], idx),
+    ));
+    playerCol.appendChild(actRow);
+
+    // Column 2: score component bars ("Why this won?")
     const barsCol = document.createElement("div");
     barsCol.className = "inspector-bars";
     const comps = entry.components && typeof entry.components === "object" ? entry.components : {};
@@ -1049,7 +1346,7 @@
       barsCol.appendChild(none);
     }
 
-    // Right column: timing, transition picker & metadata
+    // Column 3: timing, transition picker & metadata
     const metaCol = document.createElement("div");
     metaCol.className = "inspector-meta-list";
     const addMeta = (k, v) => {
@@ -1061,7 +1358,7 @@
     };
     addMeta("Beat anchor", `${Number(entry.beat_time_s || 0).toFixed(2)}s`);
     addMeta("Speed", `${Number(entry.speed_start ?? entry.speed ?? 1).toFixed(2)}× → ${Number(entry.speed_end ?? entry.speed ?? 1).toFixed(2)}×`);
-    addMeta("Audio interest", `${Number(entry.audio_interest || 0).toFixed(2)}`);
+    addMeta("Audio interest", `${Number(entry.audio_interest || 0).toFixed(2)}${isSpot ? " (Spotlight)" : ""}`);
     if (entry.luma_offset) addMeta("Luma nudge", `${Number(entry.luma_offset) >= 0 ? "+" : ""}${Number(entry.luma_offset).toFixed(3)}`);
     if (entry.stabilize) addMeta("Stabilize", "deshake active");
 
@@ -1085,7 +1382,7 @@
       metaCol.appendChild(trRow);
     }
 
-    els.inspectorBody.append(barsCol, metaCol);
+    els.inspectorBody.append(playerCol, barsCol, metaCol);
     els.planInspector.classList.remove("hidden");
   }
 
@@ -1591,7 +1888,43 @@
     updateSparklinePlayhead();
   }
 
+  function syncPlayingPlanTile() {
+    if (!currentPlan || !els.songAudio || !els.planTimeline) return;
+    const entries = extractPlanEntries(currentPlan);
+    if (!entries.length) return;
+    const cur = Number(els.songAudio.currentTime) || 0;
+    const playing = !els.songAudio.paused && cur > 0;
+    const startOffset = Number(currentPlan.song_start_s || 0);
+    let activeIdx = -1;
+    if (playing || cur > 0) {
+      let cursor = startOffset;
+      for (let i = 0; i < entries.length; i += 1) {
+        const e = entries[i];
+        const beatT = Number.isFinite(Number(e.beat_time_s)) && Number(e.beat_time_s) >= startOffset
+          ? Number(e.beat_time_s)
+          : cursor;
+        const dur = Number(e.out_duration_s) || (Number(e.end_s) - Number(e.start_s)) || 0;
+        const nextEnd = beatT + dur;
+        cursor = nextEnd;
+        if (cur >= beatT && cur < nextEnd) {
+          activeIdx = i;
+          break;
+        }
+      }
+    }
+    if (activeIdx === lastPlayingPlanIdx) return;
+    lastPlayingPlanIdx = activeIdx;
+    for (const tile of els.planTimeline.children) {
+      const isMatch = Number(tile.dataset.index) === activeIdx;
+      tile.classList.toggle("is-playing", isMatch);
+      if (isMatch && playing && typeof tile.scrollIntoView === "function") {
+        tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+      }
+    }
+  }
+
   function updateSparklinePlayhead() {
+    syncPlayingPlanTile();
     if (!els.songSparkline || !els.songAudio) return;
     const head = els.songSparkline.querySelector(".sparkline-playhead");
     if (!head) return;
@@ -1774,6 +2107,9 @@
   els.renderPreviewBtn.addEventListener("click", renderPreview);
   if (els.planPreviewBtn) els.planPreviewBtn.addEventListener("click", () => renderCurrentPlan(true));
   if (els.planRenderBtn) els.planRenderBtn.addEventListener("click", () => renderCurrentPlan(false));
+  if (els.planUndoBtn) els.planUndoBtn.addEventListener("click", undoPlan);
+  if (els.planRedoBtn) els.planRedoBtn.addEventListener("click", redoPlan);
+  if (els.planApplyTitlesBtn) els.planApplyTitlesBtn.addEventListener("click", applyPlanTitles);
   if (els.promoteFinalBtn) els.promoteFinalBtn.addEventListener("click", () => renderCurrentPlan(false));
   if (els.modalCancel) els.modalCancel.addEventListener("click", cancelActiveRender);
   if (els.reopenModalBtn) {
@@ -1868,6 +2204,19 @@
     if (e.key === "Escape" && modalOpen) {
       closeModal();
       return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !modalOpen && !isEditableTarget(e.target)) {
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undoPlan();
+        return;
+      }
+      if ((k === "z" && e.shiftKey) || k === "y") {
+        e.preventDefault();
+        redoPlan();
+        return;
+      }
     }
     if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
 
@@ -1976,6 +2325,7 @@
     }
   });
 
+  loadEngineInfo();
   loadOptions();
   loadPreferences();
   loadImportSources();

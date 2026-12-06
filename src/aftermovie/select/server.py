@@ -38,7 +38,10 @@ so it can also be driven directly from tests.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -243,6 +246,12 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 self._serve_media_file(out_path)
                 return
+            if route == "/api/engine":
+                self._send_json({"engine": "python", "version": "0.9.0"})
+                return
+            if route == "/api/media/clip":
+                self._serve_clip_media(parsed.query)
+                return
             if route == "/api/media/song":
                 song = self.service.song_default
                 if song is None or not Path(song).is_file():
@@ -328,6 +337,12 @@ class _Handler(BaseHTTPRequestHandler):
             if route == "/api/plan/edit":
                 self._handle_plan_edit(body)
                 return
+            if route == "/api/plan/undo":
+                self._handle_plan_undo()
+                return
+            if route == "/api/plan/redo":
+                self._handle_plan_redo()
+                return
             if route == "/api/import":
                 self._handle_import(body)
                 return
@@ -379,6 +394,11 @@ class _Handler(BaseHTTPRequestHandler):
             "selected": r.selected,
             "captured_at": r.captured_at,
             "size_bytes": r.size_bytes,
+            "has_hilight": r.has_hilight,
+            "has_face": r.has_face,
+            "is_hdr": r.is_hdr,
+            "duration_s": r.duration_s,
+            "in_plan": r.in_plan,
         } for r in rows]
         self._send_json(payload)
 
@@ -387,7 +407,9 @@ class _Handler(BaseHTTPRequestHandler):
         if plan is None:
             self._send_json({"error": "no_plan"}, status=404)
             return
-        self._send_json(plan)
+        out = dict(plan)
+        out["_history"] = self.service.history_state()
+        self._send_json(out)
 
     def _serve_thumb(self, key: str) -> None:
         body = self.service.thumb_for_key(key)
@@ -454,7 +476,53 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
             return
+        plan["_history"] = self.service.history_state()
         self._send_json(plan)
+
+    def _handle_plan_undo(self) -> None:
+        try:
+            plan = self.service.undo_plan()
+        except ValueError as e:
+            self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+            return
+        plan["_history"] = self.service.history_state()
+        self._send_json(plan)
+
+    def _handle_plan_redo(self) -> None:
+        try:
+            plan = self.service.redo_plan()
+        except ValueError as e:
+            self._send_json({"error": "bad_request", "detail": str(e)}, status=400)
+            return
+        plan["_history"] = self.service.history_state()
+        self._send_json(plan)
+
+    def _serve_clip_media(self, query: str) -> None:
+        """Stream a clip file inside `clips_root` (or materialized still cache) with Range support."""
+        qs = parse_qs(query)
+        raw = (qs.get("path") or [""])[0]
+        if not raw:
+            self._send_json({"error": "bad_request", "detail": "missing path"}, status=400)
+            return
+        target = Path(raw).expanduser().resolve()
+        allowed_roots = [self.service.clips_root.resolve()]
+        try:
+            from aftermovie.config import data_dir
+            allowed_roots.append((data_dir() / "cache" / "stills").resolve())
+        except Exception:
+            pass
+        in_allowed = False
+        for root in allowed_roots:
+            try:
+                target.relative_to(root)
+                in_allowed = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed or not target.is_file():
+            self._send_json({"error": "forbidden", "detail": "clip path outside allowed root"}, status=403)
+            return
+        self._serve_media_file(target)
 
     def _serve_import_sources(self) -> None:
         try:
@@ -682,11 +750,169 @@ class SelectServer:
             self.stop()
 
 
+def find_rust_editor_binary() -> Path | None:
+    """Locate the compiled native Rust `aftermovie-editor` binary if installed."""
+    env_bin = os.environ.get("AFTERMOVIE_RUST_EDITOR")
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+
+    # Repo-local release/debug builds (editable install).
+    repo_root = Path(__file__).resolve().parents[3]
+    for profile in ("release", "debug"):
+        cand = repo_root / "rust" / "aftermovie-editor" / "target" / profile / "aftermovie-editor"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+
+    # Installed into ~/.skills-data/aftermovie/bin/ by setup.sh.
+    try:
+        from aftermovie.config import data_dir
+
+        installed = data_dir() / "bin" / "aftermovie-editor"
+        if installed.is_file() and os.access(installed, os.X_OK):
+            return installed
+    except Exception:
+        pass
+
+    on_path = shutil.which("aftermovie-editor")
+    if on_path:
+        return Path(on_path)
+    return None
+
+
+class HybridRustSelectServer:
+    """Co-launches the native Rust `aftermovie-editor` binary in front of Python `SelectServer`.
+
+    Hot paths (static UI, parallel source scan + MP4 HiLight/HDR probe, parallel
+    thumbnails, zero-blocking async HTTP Range 4K video/song streaming, atomic
+    selection saves) run natively in Rust; ML/librosa/render/MTP endpoints proxy
+    seamlessly over loopback to the internal Python worker.
+    """
+
+    def __init__(
+        self,
+        clips: Path,
+        *,
+        port: int = 8765,
+        song: Path | None = None,
+        static_dir: Path | None = None,
+        rust_bin: Path | None = None,
+    ) -> None:
+        self.clips_root = Path(clips).expanduser().resolve()
+        if not self.clips_root.is_dir():
+            raise NotADirectoryError(f"--clips path is not a directory: {self.clips_root}")
+        self.static_dir = (
+            Path(static_dir).resolve()
+            if static_dir is not None
+            else Path(__file__).resolve().parent / "static"
+        )
+        self.rust_bin = rust_bin or find_rust_editor_binary()
+        if self.rust_bin is None:
+            raise FileNotFoundError(
+                "Native Rust `aftermovie-editor` binary not found. "
+                "Build it with: cargo build --release --manifest-path rust/aftermovie-editor/Cargo.toml"
+            )
+        self.requested_port = port
+        self.port = port
+        self.song = Path(song).expanduser().resolve() if song else None
+        self._py_backend = SelectServer(
+            self.clips_root, port=0, song=self.song, static_dir=self.static_dir
+        )
+        self._proc: subprocess.Popen[str] | None = None
+
+    @property
+    def service(self) -> SelectionService:
+        return self._py_backend.service
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
+
+    def __enter__(self) -> "HybridRustSelectServer":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        from aftermovie.config import data_dir
+
+        self._py_backend.start()
+        backend_url = f"http://127.0.0.1:{self._py_backend.port}"
+        cmd = [
+            str(self.rust_bin),
+            "--clips", str(self.clips_root),
+            "--port", str(self.requested_port),
+            "--static-dir", str(self.static_dir),
+            "--python-backend", backend_url,
+            "--data-dir", str(data_dir()),
+        ]
+        if self.song is not None:
+            cmd.extend(["--song", str(self.song)])
+
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        deadline = time.monotonic() + 10.0
+        ready_line = ""
+        assert self._proc.stdout is not None
+        while time.monotonic() < deadline:
+            line = self._proc.stdout.readline()
+            if line:
+                ready_line = line.strip()
+                if ready_line.startswith("READY http://"):
+                    bound = ready_line.split("READY http://", 1)[1]
+                    self.port = int(bound.rsplit(":", 1)[1].rstrip("/"))
+                    return
+            if self._proc.poll() is not None:
+                err = self._proc.stderr.read() if self._proc.stderr else ""
+                self.stop()
+                raise RuntimeError(
+                    f"aftermovie-editor exited early ({self._proc.returncode}): {err.strip()}"
+                )
+            time.sleep(0.02)
+        self.stop()
+        raise TimeoutError("Timed out waiting for Rust aftermovie-editor READY signal")
+
+    def stop(self) -> None:
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2)
+            self._proc = None
+        self._py_backend.stop()
+
+
 def run(clips: Path, *, port: int = 8765, song: Path | None = None,
-        open_browser: bool = True) -> None:
+        open_browser: bool = True, engine: str = "auto") -> None:
     """CLI entry point — print banner, optionally open browser, block on serve."""
-    srv = SelectServer(clips, port=port, song=song)
+    rust_bin = find_rust_editor_binary() if engine in ("auto", "rust") else None
+    if engine == "rust" and rust_bin is None:
+        raise RuntimeError(
+            "Requested --engine rust, but `aftermovie-editor` binary was not found.\n"
+            "Build it with: cargo build --release --manifest-path rust/aftermovie-editor/Cargo.toml"
+        )
+
+    srv: SelectServer | HybridRustSelectServer
+    if rust_bin is not None:
+        srv = HybridRustSelectServer(clips, port=port, song=song, rust_bin=rust_bin)
+        engine_label = f"Rust ({rust_bin})"
+    else:
+        srv = SelectServer(clips, port=port, song=song)
+        engine_label = "Python (stdlib)"
+
     srv.start()
+    print(f"Engine: {engine_label}", flush=True)
     print(f"Server: {srv.url}", flush=True)
     print(f"Clips:  {srv.clips_root}", flush=True)
     print("Press Ctrl-C to stop.", flush=True)
@@ -698,7 +924,7 @@ def run(clips: Path, *, port: int = 8765, song: Path | None = None,
             pass
     try:
         # Block until interrupted. We use a sleep loop so the daemon HTTP
-        # thread keeps running.
+        # thread / Rust child process keeps running cleanly.
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:

@@ -1281,6 +1281,55 @@ class SelectionService:
                 new_s0 = max(0.0, min(s0 + delta_s, max(0.0, max_dur - span)))
                 ent["start_s"] = round(new_s0, 3)
                 ent["end_s"] = round(min(max_dur, new_s0 + span), 3)
+            elif kind == "trim":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                ent = entries[idx]
+                cur_s0 = float(ent.get("start_s", 0.0))
+                cur_s1 = float(ent.get("end_s", cur_s0 + 1.5))
+                new_s0 = max(0.0, float(op.get("start_s", cur_s0)))
+                new_s1 = float(op.get("end_s", cur_s1))
+                _, by_path = _catalog_map()
+                clip_info = by_path.get(str(ent.get("source") or "")) or {}
+                clip_dur = clip_info.get("duration_s")
+                if clip_dur:
+                    cd = float(clip_dur)
+                    new_s1 = min(new_s1, cd)
+                    if new_s0 > cd - 0.2:
+                        new_s0 = max(0.0, cd - 0.2)
+                if new_s1 < new_s0 + 0.2:
+                    new_s1 = new_s0 + 0.2
+                s0_spd = float(ent.get("speed_start", ent.get("speed", 1.0)))
+                s1_spd = float(ent.get("speed_end", ent.get("speed", s0_spd)))
+                avg_spd = max(0.25, min(4.0, 0.5 * (s0_spd + s1_spd)))
+                out_d = float(op.get("out_duration_s", (new_s1 - new_s0) / avg_spd))
+                ent["start_s"] = round(new_s0, 3)
+                ent["end_s"] = round(new_s1, 3)
+                ent["out_duration_s"] = round(max(0.25, min(30.0, out_d)), 3)
+            elif kind == "split":
+                idx = int(op["index"])
+                if not (0 <= idx < len(entries)):
+                    raise ValueError(f"entry index {idx} out of range")
+                orig = entries[idx]
+                cur_s0 = float(orig.get("start_s", 0.0))
+                cur_s1 = float(orig.get("end_s", cur_s0 + 2.0))
+                out_d = float(orig.get("out_duration_s") or max(0.5, cur_s1 - cur_s0))
+                if out_d < 0.6:
+                    raise ValueError("Cut is too short to split (minimum 0.6s).")
+                offset = max(0.25, min(out_d - 0.25, float(op.get("at_offset_s", out_d * 0.5))))
+                mid_src = cur_s0 + (cur_s1 - cur_s0) * (offset / out_d)
+                left = copy.deepcopy(orig)
+                left["start_s"] = round(cur_s0, 3)
+                left["end_s"] = round(mid_src, 3)
+                left["out_duration_s"] = round(offset, 3)
+                right = copy.deepcopy(orig)
+                right["start_s"] = round(mid_src, 3)
+                right["end_s"] = round(cur_s1, 3)
+                right["out_duration_s"] = round(out_d - offset, 3)
+                right["transition_in"] = {"kind": "cut", "duration_s": 0.0}
+                entries[idx] = left
+                entries.insert(idx + 1, right)
             elif kind == "set_speed":
                 idx = int(op["index"])
                 if not (0 <= idx < len(entries)):

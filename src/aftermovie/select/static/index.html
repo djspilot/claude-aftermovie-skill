@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aftermovie — pick your clips</title>
-  <link rel="stylesheet" href="style.css?v=11">
+  <link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
   <header class="topbar">
@@ -334,6 +334,35 @@
         <button id="plan-apply-titles-btn" class="btn ghost" type="button">Apply titles</button>
       </div>
       <div id="plan-empty" class="plan-empty hidden">Click <strong>✨ Generate Plan</strong> (or Render once) to inspect and steer the timeline.</div>
+      <div id="program-monitor" class="program-monitor hidden" aria-label="Realtime program monitor">
+        <div class="monitor-stage-wrap">
+          <div id="monitor-stage" class="monitor-stage">
+            <video id="deck-a" class="monitor-deck active" playsinline preload="auto" muted></video>
+            <video id="deck-b" class="monitor-deck" playsinline preload="auto" muted></video>
+            <img id="deck-still" class="monitor-deck monitor-still hidden" alt="">
+            <div id="deck-black" class="monitor-black-veil" aria-hidden="true"></div>
+            <div id="deck-title-overlay" class="monitor-title-overlay hidden" aria-live="polite">
+              <div id="deck-title-main" class="monitor-title-main"></div>
+              <div id="deck-title-sub" class="monitor-title-sub"></div>
+            </div>
+            <div id="monitor-cut-hud" class="monitor-cut-hud"></div>
+          </div>
+        </div>
+        <div class="monitor-controls">
+          <div class="monitor-transport">
+            <button id="monitor-prev-btn" class="btn ghost" type="button" title="Previous cut">⏮</button>
+            <button id="monitor-play-btn" class="btn primary" type="button" title="Play / Pause realtime timeline (Space or L/K)">▶ Play</button>
+            <button id="monitor-next-btn" class="btn ghost" type="button" title="Next cut">⏭</button>
+            <button id="monitor-split-btn" class="btn ghost" type="button" title="Split active cut at playhead (S)">✂ Split</button>
+            <span id="monitor-timecode" class="monitor-timecode">00:00.0 / 00:00.0</span>
+            <span id="monitor-proxy-status" class="monitor-proxy-status hidden" title="Native Rust H.264 edit-proxy readiness for instant scrubbing"></span>
+          </div>
+          <div id="monitor-scrub" class="monitor-scrub" role="slider" tabindex="0"
+               aria-label="Realtime timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <canvas id="monitor-waveform" class="monitor-waveform" width="900" height="52"></canvas>
+          </div>
+        </div>
+      </div>
       <div id="plan-timeline" class="plan-timeline" role="list" aria-label="Plan entries"></div>
       <div id="plan-inspector" class="plan-inspector hidden" aria-label="Why this clip won">
         <div class="inspector-header">
@@ -424,6 +453,6 @@
     </div>
   </template>
 
-  <script src="app.js?v=11" defer></script>
+  <script src="app.js?v=12" defer></script>
 </body>
 </html>

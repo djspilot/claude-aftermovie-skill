@@ -247,10 +247,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._serve_media_file(out_path)
                 return
             if route == "/api/engine":
-                self._send_json({"engine": "python", "version": "0.9.0"})
+                self._send_json({"engine": "python", "version": "0.10.0", "realtime": True})
                 return
-            if route == "/api/media/clip":
+            if route == "/api/media/clip" or route == "/api/media/proxy":
                 self._serve_clip_media(parsed.query)
+                return
+            if route == "/api/proxies/status":
+                self._send_json({"total": 0, "ready": 0, "in_progress": 0, "items": {}})
+                return
+            if route == "/api/media/filmstrip":
+                self._send_json({"error": "rust_only"}, status=404)
+                return
+            if route == "/api/media/waveform":
+                self._serve_waveform_fallback()
                 return
             if route == "/api/media/song":
                 song = self.service.song_default
@@ -342,6 +351,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/plan/redo":
                 self._handle_plan_redo()
+                return
+            if route == "/api/proxies/warm":
+                self._send_json({"total": 0, "ready": 0, "queued": 0})
                 return
             if route == "/api/import":
                 self._handle_import(body)
@@ -496,6 +508,22 @@ class _Handler(BaseHTTPRequestHandler):
             return
         plan["_history"] = self.service.history_state()
         self._send_json(plan)
+
+    def _serve_waveform_fallback(self) -> None:
+        """Fallback waveform peaks from cached song_info when running on Python engine."""
+        song = self.service.song_default
+        if song is None or not Path(song).is_file():
+            self._send_json({"error": "no_song"}, status=404)
+            return
+        try:
+            info = self.service.song_info(Path(song))
+            self._send_json({
+                "path": str(song),
+                "duration_s": float(info.get("duration_s") or 0.0),
+                "peaks": list(info.get("energy_curve_samples") or []),
+            })
+        except Exception:
+            self._send_json({"error": "waveform_unavailable"}, status=404)
 
     def _serve_clip_media(self, query: str) -> None:
         """Stream a clip file inside `clips_root` (or materialized still cache) with Range support."""

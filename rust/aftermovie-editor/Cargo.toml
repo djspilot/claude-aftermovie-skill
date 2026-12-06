@@ -1,8 +1,8 @@
 [package]
 name = "aftermovie-editor"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
-description = "High-performance Rust editor server (axum/tokio/rayon) for aftermovie select — instant 4K Range streaming, parallel thumbnails, and native MP4 HiLight/HDR scanning."
+description = "High-performance Rust realtime editing & playback server (axum/tokio/rayon) for aftermovie select — sub-ms plan engine, H.264 edit-proxies, filmstrips, waveform peaks, and 4K Range streaming."
 license = "MIT"
 
 [dependencies]

@@ -116,6 +116,24 @@
     planChaptersCheck: $("#plan-chapters-check"),
     planApplyTitlesBtn: $("#plan-apply-titles-btn"),
     planTileTemplate: $("#plan-tile-template"),
+    programMonitor: $("#program-monitor"),
+    monitorStage: $("#monitor-stage"),
+    deckA: $("#deck-a"),
+    deckB: $("#deck-b"),
+    deckStill: $("#deck-still"),
+    deckBlack: $("#deck-black"),
+    deckTitleOverlay: $("#deck-title-overlay"),
+    deckTitleMain: $("#deck-title-main"),
+    deckTitleSub: $("#deck-title-sub"),
+    monitorCutHud: $("#monitor-cut-hud"),
+    monitorPrevBtn: $("#monitor-prev-btn"),
+    monitorPlayBtn: $("#monitor-play-btn"),
+    monitorNextBtn: $("#monitor-next-btn"),
+    monitorSplitBtn: $("#monitor-split-btn"),
+    monitorTimecode: $("#monitor-timecode"),
+    monitorProxyStatus: $("#monitor-proxy-status"),
+    monitorScrub: $("#monitor-scrub"),
+    monitorWaveform: $("#monitor-waveform"),
     planInspector: $("#plan-inspector"),
     inspectorTitle: $("#inspector-title"),
     inspectorSubtitle: $("#inspector-subtitle"),
@@ -174,18 +192,32 @@
     return res.json();
   }
 
+  let isRustEngine = false;
+  let monitorPlaying = false;
+  let monitorTimeS = 0;
+  let monitorTotalS = 0;
+  let monitorActiveCutIdx = -1;
+  let monitorActiveDeck = "a";
+  let monitorRafId = null;
+  let monitorLastWallMs = 0;
+  let monitorWaveformPeaks = [];
+  let monitorWaveformSong = "";
+  let proxyPollTimer = null;
+  let isScrubbingMonitor = false;
+
   async function loadEngineInfo() {
     if (!els.engineBadge) return;
     try {
       const info = await fetch("/api/engine").then((r) => (r.ok ? r.json() : null));
       if (!info || !info.engine) return;
       const isRust = info.engine === "rust";
+      isRustEngine = isRust;
       els.engineBadge.textContent = isRust ? "⚡ Rust" : "Python";
       els.engineBadge.classList.toggle("is-rust", isRust);
       els.engineBadge.classList.remove("hidden");
       els.engineBadge.title = isRust
-        ? `Native Rust editor server v${info.version || "0.9.0"} (${info.workers || ""} threads)`
-        : `Python editor server v${info.version || "0.9.0"}`;
+        ? `Native Rust realtime engine v${info.version || "0.10.0"} (${info.workers || ""} threads)`
+        : `Python editor server v${info.version || "0.10.0"}`;
     } catch {
       // Optional endpoint on older servers.
     }
@@ -884,6 +916,8 @@
     if (els.planRedoBtn) els.planRedoBtn.classList.add("hidden");
     if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.add("hidden");
     if (els.planTitlesBar) els.planTitlesBar.classList.add("hidden");
+    stopMonitorPlayback();
+    if (els.programMonitor) els.programMonitor.classList.add("hidden");
     renderGrid();
   }
 
@@ -981,7 +1015,488 @@
       els.planInspector.classList.add("hidden");
     }
     if (lastSongInfo) renderSparkline(lastSongInfo);
+    refreshProgramMonitor(entries, currentPlan);
     syncPlayingPlanTile();
+  }
+
+  // -------- Realtime Dual-Deck Program Monitor & Rust Edit-Proxy Engine --------
+  function proxyUrlFor(path) {
+    const endpoint = isRustEngine ? "/api/media/proxy" : "/api/media/clip";
+    return `${endpoint}?path=${encodeURIComponent(path)}`;
+  }
+
+  function formatTimecode(s) {
+    const clamped = Math.max(0, Number(s) || 0);
+    const m = Math.floor(clamped / 60);
+    const sec = (clamped % 60).toFixed(1).padStart(4, "0");
+    return `${String(m).padStart(2, "0")}:${sec}`;
+  }
+
+  function computeCutWindows(entries) {
+    const wins = [];
+    let cursor = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      const dur = Number(e.out_duration_s) || Math.max(0.3, Number(e.end_s) - Number(e.start_s)) || 1.5;
+      const startT = Number.isFinite(Number(e.beat_time_s)) && Number(e.beat_time_s) >= cursor - 0.05
+        ? Number(e.beat_time_s)
+        : cursor;
+      wins.push({ idx: i, startT, endT: startT + dur, dur, entry: e });
+      cursor = startT + dur;
+    }
+    return { wins, total: cursor };
+  }
+
+  function refreshProgramMonitor(entries, plan) {
+    if (!els.programMonitor || !entries.length) return;
+    els.programMonitor.classList.remove("hidden");
+    const { wins, total } = computeCutWindows(entries);
+    monitorTotalS = total;
+    if (monitorTimeS > total) monitorTimeS = 0;
+
+    if (els.monitorStage) {
+      const aspect = String((plan && plan.aspect) || (els.aspect && els.aspect.value) || "16:9");
+      els.monitorStage.classList.toggle("aspect-9-16", aspect === "9:16");
+      els.monitorStage.classList.toggle("aspect-1-1", aspect === "1:1");
+    }
+
+    const active = findCutAtTime(wins, monitorTimeS);
+    if (active) {
+      activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
+    }
+    updateMonitorTimecodeUI();
+    renderMonitorTitles(monitorTimeS);
+    renderMonitorWaveformCanvas();
+    loadMonitorWaveform();
+    scheduleProxyStatusPoll(true);
+  }
+
+  function findCutAtTime(wins, t) {
+    if (!wins.length) return null;
+    for (const w of wins) {
+      if (t >= w.startT && t < w.endT) return w;
+    }
+    return t >= wins[wins.length - 1].endT ? wins[wins.length - 1] : wins[0];
+  }
+
+  function setDeckVideo(deck, srcUrl, targetTime, rate, shouldPlay) {
+    if (!deck) return;
+    const sameSrc = deck.dataset.srcUrl === srcUrl;
+    if (!sameSrc) {
+      deck.dataset.srcUrl = srcUrl;
+      deck.src = srcUrl;
+      const onLoaded = () => {
+        try {
+          if (Number.isFinite(targetTime) && targetTime >= 0) {
+            deck.currentTime = Math.min(targetTime, Math.max(0, (deck.duration || targetTime + 1) - 0.05));
+          }
+          deck.playbackRate = rate;
+          if (shouldPlay) deck.play().catch(() => {});
+        } catch {}
+      };
+      deck.addEventListener("loadedmetadata", onLoaded, { once: true });
+    } else {
+      try {
+        if (Math.abs((deck.currentTime || 0) - targetTime) > 0.18 && deck.readyState >= 1) {
+          deck.currentTime = targetTime;
+        }
+        deck.playbackRate = rate;
+        if (shouldPlay && deck.paused) deck.play().catch(() => {});
+        if (!shouldPlay && !deck.paused) deck.pause();
+      } catch {}
+    }
+  }
+
+  function preloadNextMonitorDeck(standbyDeck, nextEntry) {
+    if (!standbyDeck || !nextEntry || !nextEntry.source) return;
+    const src = nextEntry.source;
+    if (Boolean(nextEntry.origin_still) && !String(src).toLowerCase().endsWith(".mp4")) return;
+    const url = proxyUrlFor(src);
+    const startS = Number(nextEntry.start_s || 0);
+    if (standbyDeck.dataset.srcUrl !== url) {
+      standbyDeck.dataset.srcUrl = url;
+      standbyDeck.src = url;
+      standbyDeck.addEventListener("loadedmetadata", () => {
+        try {
+          standbyDeck.currentTime = startS;
+          standbyDeck.pause();
+        } catch {}
+      }, { once: true });
+    } else if (standbyDeck.readyState >= 1 && Math.abs((standbyDeck.currentTime || 0) - startS) > 0.2) {
+      try {
+        standbyDeck.currentTime = startS;
+        standbyDeck.pause();
+      } catch {}
+    }
+  }
+
+  function activateMonitorCut(idx, offsetInCut = 0, withTransition = false, winsArg = null) {
+    if (!currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    const wins = winsArg || computeCutWindows(entries).wins;
+    const win = wins[idx];
+    if (!win) return;
+    const entry = win.entry;
+    const prevIdx = monitorActiveCutIdx;
+    monitorActiveCutIdx = idx;
+
+    const displayPath = entry.origin_still || entry.source || "";
+    const srcPath = entry.source || displayPath;
+    const isStill = Boolean(entry.origin_still) && !String(srcPath).toLowerCase().endsWith(".mp4");
+    const speed = Math.max(0.25, Math.min(4.0, Number(entry.speed_start ?? entry.speed ?? 1)));
+    const targetSrcT = Math.max(0, Number(entry.start_s || 0) + Math.max(0, offsetInCut) * speed);
+    const trKind = (entry.transition_in && entry.transition_in.kind) || "cut";
+
+    if (els.monitorCutHud) {
+      const tags = [`Cut ${idx + 1}/${entries.length}`, basename(displayPath)];
+      if (Math.abs(speed - 1) > 0.05) tags.push(`${speed.toFixed(1)}×`);
+      if (entry.audio_spotlight) tags.push("🎙️ Spotlight");
+      els.monitorCutHud.textContent = tags.join(" · ");
+    }
+
+    // Smooth music ducking when Audio Spotlight is active on this cut.
+    if (els.songAudio) {
+      els.songAudio.volume = entry.audio_spotlight ? 0.42 : 1.0;
+    }
+
+    if (isStill) {
+      if (els.deckA) { els.deckA.pause(); els.deckA.classList.remove("active"); }
+      if (els.deckB) { els.deckB.pause(); els.deckB.classList.remove("active"); }
+      if (els.deckStill) {
+        const thumb = sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(srcPath) || "";
+        if (thumb) els.deckStill.src = thumb;
+        els.deckStill.classList.remove("hidden", "ken-burns");
+        void els.deckStill.offsetWidth;
+        els.deckStill.classList.add("active", "ken-burns");
+      }
+    } else {
+      if (els.deckStill) els.deckStill.classList.add("hidden");
+      const switchedCut = prevIdx !== idx;
+      if (switchedCut) {
+        monitorActiveDeck = monitorActiveDeck === "a" ? "b" : "a";
+      }
+      const activeDeck = monitorActiveDeck === "a" ? els.deckA : els.deckB;
+      const standbyDeck = monitorActiveDeck === "a" ? els.deckB : els.deckA;
+      if (activeDeck) {
+        activeDeck.classList.remove("tr-crossfade", "tr-whip", "whip-enter");
+        if (withTransition && trKind === "crossfade") activeDeck.classList.add("tr-crossfade");
+        if (withTransition && trKind === "whip") {
+          activeDeck.classList.add("tr-whip", "whip-enter");
+          requestAnimationFrame(() => activeDeck.classList.remove("whip-enter"));
+        }
+        if (withTransition && trKind === "fadeblack" && els.deckBlack) {
+          els.deckBlack.classList.add("flash");
+          setTimeout(() => els.deckBlack && els.deckBlack.classList.remove("flash"), 190);
+        }
+        const allowClipAudio = Boolean(entry.audio_spotlight)
+          || (els.audioMix && els.audioMix.value === "clip_only");
+        activeDeck.muted = !allowClipAudio;
+        setDeckVideo(activeDeck, proxyUrlFor(srcPath), targetSrcT, speed, monitorPlaying);
+        activeDeck.classList.add("active");
+      }
+      if (standbyDeck) {
+        standbyDeck.muted = true;
+        standbyDeck.classList.remove("active");
+        standbyDeck.pause();
+        const nextWin = wins[idx + 1];
+        if (nextWin) preloadNextMonitorDeck(standbyDeck, nextWin.entry);
+      }
+    }
+
+    // Highlight matching timeline tile
+    if (els.planTimeline) {
+      for (const tile of els.planTimeline.children) {
+        const isMatch = Number(tile.dataset.index) === idx;
+        tile.classList.toggle("is-playing", isMatch);
+        if (isMatch && monitorPlaying && switchedCutSafe(prevIdx, idx) && typeof tile.scrollIntoView === "function") {
+          tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+        }
+      }
+    }
+  }
+
+  function switchedCutSafe(prevIdx, idx) {
+    return prevIdx !== idx;
+  }
+
+  function renderMonitorTitles(t) {
+    if (!els.deckTitleOverlay || !currentPlan) return;
+    const cards = Array.isArray(currentPlan.titles) ? currentPlan.titles : [];
+    let match = null;
+    for (const c of cards) {
+      if (!c || !c.text) continue;
+      const dur = Number(c.duration_s || 2.2);
+      if (c.kind === "intro" && t >= 0 && t <= dur) {
+        match = c;
+        break;
+      }
+      if (c.kind === "chapter") {
+        const s = Number(c.start_s ?? 0);
+        if (t >= s && t <= s + dur) {
+          match = c;
+          break;
+        }
+      }
+      if (c.kind === "outro" && monitorTotalS > 0 && t >= Math.max(0, monitorTotalS - dur)) {
+        match = c;
+        break;
+      }
+    }
+    if (!match) {
+      els.deckTitleOverlay.classList.add("hidden");
+      return;
+    }
+    els.deckTitleOverlay.classList.remove("hidden");
+    els.deckTitleOverlay.classList.toggle("lower-third", match.kind === "chapter");
+    if (els.deckTitleMain) els.deckTitleMain.textContent = String(match.text || "");
+    if (els.deckTitleSub) els.deckTitleSub.textContent = String(match.subtitle || "");
+  }
+
+  function updateMonitorTimecodeUI() {
+    if (els.monitorTimecode) {
+      els.monitorTimecode.textContent = `${formatTimecode(monitorTimeS)} / ${formatTimecode(monitorTotalS)}`;
+    }
+    if (els.monitorPlayBtn) {
+      els.monitorPlayBtn.textContent = monitorPlaying ? "⏸ Pause" : "▶ Play";
+    }
+    if (els.monitorScrub && monitorTotalS > 0) {
+      els.monitorScrub.setAttribute(
+        "aria-valuenow",
+        String(Math.round((monitorTimeS / monitorTotalS) * 100)),
+      );
+    }
+  }
+
+  function startMonitorPlayback() {
+    if (!currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    if (!entries.length) return;
+    if (monitorTimeS >= monitorTotalS - 0.05) monitorTimeS = 0;
+    monitorPlaying = true;
+    monitorLastWallMs = performance.now();
+    const startOffset = Number(currentPlan.song_start_s || 0);
+    if (els.songAudio && currentSongPath) {
+      try {
+        els.songAudio.currentTime = startOffset + monitorTimeS;
+        els.songAudio.play().catch(() => {});
+      } catch {}
+    }
+    const { wins } = computeCutWindows(entries);
+    const active = findCutAtTime(wins, monitorTimeS);
+    if (active) activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
+    updateMonitorTimecodeUI();
+    if (monitorRafId) cancelAnimationFrame(monitorRafId);
+    monitorRafId = requestAnimationFrame(monitorTick);
+  }
+
+  function stopMonitorPlayback() {
+    monitorPlaying = false;
+    if (monitorRafId) {
+      cancelAnimationFrame(monitorRafId);
+      monitorRafId = null;
+    }
+    if (els.deckA) els.deckA.pause();
+    if (els.deckB) els.deckB.pause();
+    if (els.songAudio && !els.songAudio.paused) els.songAudio.pause();
+    updateMonitorTimecodeUI();
+  }
+
+  function toggleMonitorPlayback() {
+    if (monitorPlaying) stopMonitorPlayback();
+    else startMonitorPlayback();
+  }
+
+  function seekMonitorToTimeline(t) {
+    if (!currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    if (!entries.length) return;
+    const { wins, total } = computeCutWindows(entries);
+    monitorTotalS = total;
+    monitorTimeS = Math.max(0, Math.min(total, t));
+    const startOffset = Number(currentPlan.song_start_s || 0);
+    if (els.songAudio && currentSongPath && els.songAudio.readyState >= 1) {
+      try {
+        els.songAudio.currentTime = startOffset + monitorTimeS;
+        updateSparklinePlayhead();
+      } catch {}
+    }
+    const active = findCutAtTime(wins, monitorTimeS);
+    if (active) {
+      activateMonitorCut(active.idx, monitorTimeS - active.startT, false, wins);
+    }
+    renderMonitorTitles(monitorTimeS);
+    updateMonitorTimecodeUI();
+    renderMonitorWaveformCanvas();
+  }
+
+  function monitorTick(nowMs) {
+    if (!monitorPlaying || !currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    if (!entries.length) {
+      stopMonitorPlayback();
+      return;
+    }
+    const { wins, total } = computeCutWindows(entries);
+    monitorTotalS = total;
+    const startOffset = Number(currentPlan.song_start_s || 0);
+
+    // Lock master clock to song audio when playing smoothly, else wall-clock fallback.
+    if (els.songAudio && currentSongPath && !els.songAudio.paused && Number.isFinite(els.songAudio.currentTime)) {
+      monitorTimeS = Math.max(0, els.songAudio.currentTime - startOffset);
+    } else {
+      const dt = Math.min(0.12, Math.max(0, (nowMs - monitorLastWallMs) / 1000));
+      monitorTimeS += dt;
+    }
+    monitorLastWallMs = nowMs;
+
+    if (monitorTimeS >= total) {
+      monitorTimeS = total;
+      stopMonitorPlayback();
+      renderMonitorWaveformCanvas();
+      return;
+    }
+
+    const active = findCutAtTime(wins, monitorTimeS);
+    if (active && active.idx !== monitorActiveCutIdx) {
+      activateMonitorCut(active.idx, monitorTimeS - active.startT, true, wins);
+    }
+    renderMonitorTitles(monitorTimeS);
+    updateMonitorTimecodeUI();
+    renderMonitorWaveformCanvas();
+    monitorRafId = requestAnimationFrame(monitorTick);
+  }
+
+  function jumpMonitorCut(delta) {
+    if (!currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    const { wins } = computeCutWindows(entries);
+    if (!wins.length) return;
+    const cur = monitorActiveCutIdx >= 0 ? monitorActiveCutIdx : 0;
+    const next = Math.max(0, Math.min(wins.length - 1, cur + delta));
+    seekMonitorToTimeline(wins[next].startT);
+    openPlanInspector(next);
+  }
+
+  function splitAtMonitorPlayhead() {
+    if (!currentPlan) return;
+    const entries = extractPlanEntries(currentPlan);
+    const { wins } = computeCutWindows(entries);
+    const active = findCutAtTime(wins, monitorTimeS);
+    if (!active) return;
+    const rawOffset = monitorTimeS - active.startT;
+    const offset = (rawOffset > 0.25 && rawOffset < active.dur - 0.25)
+      ? rawOffset
+      : active.dur * 0.5;
+    editPlan([{ op: "split", index: active.idx, at_offset_s: Number(offset.toFixed(3)) }], active.idx);
+    toast(`Split cut #${active.idx + 1} at +${offset.toFixed(1)}s`, "ok");
+  }
+
+  async function loadMonitorWaveform() {
+    if (!currentSongPath || monitorWaveformSong === currentSongPath) return;
+    monitorWaveformSong = currentSongPath;
+    try {
+      const res = await fetch("/api/media/waveform?buckets=360");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.peaks) && data.peaks.length) {
+        monitorWaveformPeaks = data.peaks;
+        renderMonitorWaveformCanvas();
+      }
+    } catch {
+      // Optional fast Rust waveform endpoint
+    }
+  }
+
+  function renderMonitorWaveformCanvas() {
+    const canvas = els.monitorWaveform;
+    if (!canvas || !currentPlan) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const entries = extractPlanEntries(currentPlan);
+    const { wins, total } = computeCutWindows(entries);
+    if (total <= 0) return;
+
+    // 1. Highlight active cut span
+    const activeWin = wins[monitorActiveCutIdx];
+    if (activeWin) {
+      const x0 = (activeWin.startT / total) * w;
+      const x1 = (activeWin.endT / total) * w;
+      ctx.fillStyle = "rgba(78, 161, 255, 0.16)";
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    }
+
+    // 2. Waveform peak bars (from Rust /api/media/waveform or song_info fallback)
+    const peaks = monitorWaveformPeaks.length
+      ? monitorWaveformPeaks
+      : (lastSongInfo && Array.isArray(lastSongInfo.energy_curve_samples) ? lastSongInfo.energy_curve_samples : []);
+    if (peaks.length) {
+      const barW = Math.max(1.5, w / peaks.length);
+      const playedX = (monitorTimeS / total) * w;
+      for (let i = 0; i < peaks.length; i += 1) {
+        const amp = Math.max(0.06, Math.min(1, Number(peaks[i]) || 0));
+        const bh = amp * (h - 10);
+        const x = (i / peaks.length) * w;
+        ctx.fillStyle = x <= playedX ? "rgba(78, 161, 255, 0.85)" : "rgba(154, 160, 170, 0.35)";
+        ctx.fillRect(x, (h - bh) * 0.5, Math.max(1, barW - 0.8), bh);
+      }
+    }
+
+    // 3. Cut boundary ticks
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+    ctx.lineWidth = 1;
+    for (const win of wins) {
+      const x = Math.round((win.startT / total) * w) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+
+    // 4. Playhead needle
+    const px = Math.max(1, Math.min(w - 1, (monitorTimeS / total) * w));
+    ctx.strokeStyle = "#ff4d5e";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+  }
+
+  async function scheduleProxyStatusPoll(kickWarm = false) {
+    if (!els.monitorProxyStatus || !isRustEngine) return;
+    if (proxyPollTimer) {
+      clearTimeout(proxyPollTimer);
+      proxyPollTimer = null;
+    }
+    try {
+      if (kickWarm) {
+        await fetch("/api/proxies/warm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }).catch(() => {});
+      }
+      const st = await fetch("/api/proxies/status").then((r) => (r.ok ? r.json() : null));
+      if (!st || !st.total) {
+        els.monitorProxyStatus.classList.add("hidden");
+        return;
+      }
+      els.monitorProxyStatus.classList.remove("hidden");
+      const allReady = st.ready >= st.total;
+      els.monitorProxyStatus.classList.toggle("ready", allReady);
+      els.monitorProxyStatus.textContent = allReady
+        ? `⚡ ${st.ready}/${st.total} Proxies ready`
+        : `⚡ Proxies ${st.ready}/${st.total}…`;
+      if (!allReady) {
+        proxyPollTimer = setTimeout(() => scheduleProxyStatusPoll(false), 1200);
+      }
+    } catch {
+      // ignore poll failure
+    }
   }
 
   function buildPlanTile(entry, idx = 0, total = 1, chapterLabel = null) {
@@ -1124,6 +1639,10 @@
     node.addEventListener("click", () => {
       openPlanInspector(idx);
       seekSongToPlanEntry(entry);
+      if (currentPlan) {
+        const { wins } = computeCutWindows(extractPlanEntries(currentPlan));
+        if (wins[idx]) seekMonitorToTimeline(wins[idx].startT);
+      }
     });
 
     const leftBtn = node.querySelector(".plan-move-left");
@@ -1249,7 +1768,7 @@
       vid.muted = true;
       vid.playsInline = true;
       vid.preload = "metadata";
-      vid.src = `/api/media/clip?path=${encodeURIComponent(srcPath)}`;
+      vid.src = proxyUrlFor(srcPath);
       vid.addEventListener("loadedmetadata", () => {
         try {
           if (Number.isFinite(startS) && startS > 0 && startS < (vid.duration || Infinity)) {
@@ -1263,6 +1782,51 @@
         }
       });
       playerCol.appendChild(vid);
+
+      // 8-frame Rust Filmstrip & live In/Out Trim sliders
+      const srcMeta = sources.find((s) => s.path === srcPath);
+      const maxDur = Math.max(endS + 2, Number(srcMeta && srcMeta.duration_s) || endS + 4, 2.0);
+      const filmWrap = document.createElement("div");
+      filmWrap.className = "inspector-filmstrip-wrap";
+      const strip = document.createElement("img");
+      strip.className = "inspector-filmstrip";
+      strip.alt = "Clip filmstrip";
+      strip.loading = "lazy";
+      strip.src = `/api/media/filmstrip?path=${encodeURIComponent(srcPath)}`;
+      strip.addEventListener("error", () => strip.classList.add("hidden"));
+      filmWrap.appendChild(strip);
+
+      const makeTrimRow = (labelText, curVal, onCommit) => {
+        const row = document.createElement("label");
+        row.className = "inspector-trim-row";
+        const lbl = document.createElement("span");
+        lbl.textContent = labelText;
+        const inp = document.createElement("input");
+        inp.type = "range";
+        inp.min = "0";
+        inp.max = maxDur.toFixed(2);
+        inp.step = "0.1";
+        inp.value = Math.min(maxDur, Math.max(0, curVal)).toFixed(2);
+        const valSpan = document.createElement("span");
+        valSpan.textContent = `${Number(inp.value).toFixed(1)}s`;
+        inp.addEventListener("input", () => {
+          valSpan.textContent = `${Number(inp.value).toFixed(1)}s`;
+          try { vid.currentTime = Number(inp.value); } catch {}
+        });
+        inp.addEventListener("change", () => onCommit(Number(inp.value)));
+        row.append(lbl, inp, valSpan);
+        return { row, inp };
+      };
+      const inTrim = makeTrimRow("In", startS, (val) => {
+        const nextEnd = Math.max(val + 0.3, Number(outTrim.inp.value));
+        editPlan([{ op: "trim", index: idx, start_s: val, end_s: nextEnd }], idx);
+      });
+      const outTrim = makeTrimRow("Out", endS, (val) => {
+        const nextStart = Math.min(Number(inTrim.inp.value), Math.max(0, val - 0.3));
+        editPlan([{ op: "trim", index: idx, start_s: nextStart, end_s: Math.max(nextStart + 0.3, val) }], idx);
+      });
+      filmWrap.append(inTrim.row, outTrim.row);
+      playerCol.appendChild(filmWrap);
     } else {
       const thumb = sourceThumbByPath.get(displayPath) || sourceThumbByPath.get(srcPath) || "";
       if (thumb) {
@@ -1312,6 +1876,11 @@
       "🔀 Swap shot",
       "Replace this cut with the next best unused clip",
       () => editPlan([{ op: "swap", index: idx }], idx),
+    ));
+    actRow.appendChild(makeCutBtn(
+      "✂ Split",
+      "Split this cut in half into two consecutive cuts",
+      () => editPlan([{ op: "split", index: idx, at_offset_s: Number(((Number(entry.out_duration_s) || 2) * 0.5).toFixed(3)) }], idx),
     ));
     playerCol.appendChild(actRow);
 
@@ -2110,6 +2679,30 @@
   if (els.planUndoBtn) els.planUndoBtn.addEventListener("click", undoPlan);
   if (els.planRedoBtn) els.planRedoBtn.addEventListener("click", redoPlan);
   if (els.planApplyTitlesBtn) els.planApplyTitlesBtn.addEventListener("click", applyPlanTitles);
+  if (els.monitorPlayBtn) els.monitorPlayBtn.addEventListener("click", toggleMonitorPlayback);
+  if (els.monitorPrevBtn) els.monitorPrevBtn.addEventListener("click", () => jumpMonitorCut(-1));
+  if (els.monitorNextBtn) els.monitorNextBtn.addEventListener("click", () => jumpMonitorCut(1));
+  if (els.monitorSplitBtn) els.monitorSplitBtn.addEventListener("click", splitAtMonitorPlayhead);
+  if (els.monitorScrub) {
+    const scrubFromClientX = (clientX) => {
+      const rect = els.monitorScrub.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || monitorTotalS <= 0) return;
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      seekMonitorToTimeline(frac * monitorTotalS);
+    };
+    els.monitorScrub.addEventListener("pointerdown", (e) => {
+      isScrubbingMonitor = true;
+      if (typeof els.monitorScrub.setPointerCapture === "function") {
+        try { els.monitorScrub.setPointerCapture(e.pointerId); } catch {}
+      }
+      scrubFromClientX(e.clientX);
+    });
+    els.monitorScrub.addEventListener("pointermove", (e) => {
+      if (isScrubbingMonitor) scrubFromClientX(e.clientX);
+    });
+    els.monitorScrub.addEventListener("pointerup", () => { isScrubbingMonitor = false; });
+    els.monitorScrub.addEventListener("pointercancel", () => { isScrubbingMonitor = false; });
+  }
   if (els.promoteFinalBtn) els.promoteFinalBtn.addEventListener("click", () => renderCurrentPlan(false));
   if (els.modalCancel) els.modalCancel.addEventListener("click", cancelActiveRender);
   if (els.reopenModalBtn) {
@@ -2242,9 +2835,24 @@
       }
       if (els.songAudio && currentSongPath) {
         e.preventDefault();
-        if (els.songAudio.paused) els.songAudio.play().catch(() => {});
-        else els.songAudio.pause();
+        if (currentPlan && els.programMonitor && !els.programMonitor.classList.contains("hidden")) {
+          toggleMonitorPlayback();
+        } else if (els.songAudio.paused) {
+          els.songAudio.play().catch(() => {});
+        } else {
+          els.songAudio.pause();
+        }
       }
+      return;
+    }
+    if (currentPlan && (e.key === "j" || e.key === "J" || e.key === "k" || e.key === "K" || e.key === "l" || e.key === "L" || e.key === "s" || e.key === "S")) {
+      const k = e.key.toLowerCase();
+      e.preventDefault();
+      if (k === "j") seekMonitorToTimeline(monitorTimeS - 2.0);
+      else if (k === "k") stopMonitorPlayback();
+      else if (k === "l") {
+        if (!monitorPlaying) startMonitorPlayback();
+      } else if (k === "s") splitAtMonitorPlayhead();
       return;
     }
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {

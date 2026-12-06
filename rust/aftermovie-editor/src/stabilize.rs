@@ -233,6 +233,7 @@ fn patch_has_texture(img: &[u8], w: usize, px: usize, py: usize, r: isize) -> bo
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn patch_sad(
     prev: &[u8],
     curr: &[u8],
@@ -292,13 +293,13 @@ fn gaussian_smooth_1d(data: &[f64], sigma: f64) -> Vec<f64> {
     }
 
     let mut out = vec![0.0; n];
-    for i in 0..n {
+    for (i, slot) in out.iter_mut().enumerate() {
         let mut acc = 0.0;
         for (k, &kv) in kernel.iter().enumerate() {
             let idx = (i as isize + k as isize - radius as isize).clamp(0, (n - 1) as isize) as usize;
             acc += data[idx] * kv;
         }
-        out[i] = acc;
+        *slot = acc;
     }
     out
 }
@@ -449,6 +450,7 @@ pub async fn compute_stabilize_curve(
 /// Decodes `out_w x out_h` RGB24 frames, tracks & smooths motion in parallel with `rayon`,
 /// warps every frame in parallel with bilinear interpolation, and pipes straight into
 /// `ffmpeg` (`h264_videotoolbox` / `libx264`) with original audio preserved.
+#[allow(clippy::too_many_arguments)]
 pub async fn stabilize_segment_native(
     src: &Path,
     out: &Path,

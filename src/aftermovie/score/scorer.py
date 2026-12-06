@@ -1411,7 +1411,7 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
     # those callers and absorb the remaining deficit.
     n_slots = max(0, len(cut_points) - 1)
     if (n_slots > 0 and len(picks) < int(n_slots * STRETCH_FILL_RATIO)
-            and source_cap == 1):
+            and source_cap == 1 and moments_per_source != 1):
         new_cap = min(source_cap + 1, STRETCH_MAX_SOURCE_CAP)
         # Re-run the greedy walker with a slightly looser cap. We use the
         # same Candidate list — bursts/visual-dups/moment-budget already

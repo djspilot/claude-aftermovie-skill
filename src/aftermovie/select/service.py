@@ -1285,51 +1285,20 @@ class SelectionService:
                 idx = int(op["index"])
                 if not (0 <= idx < len(entries)):
                     raise ValueError(f"entry index {idx} out of range")
+                delta_s = float(op.get("delta_s", 0.0))
                 ent = entries[idx]
-                cur_s0 = float(ent.get("start_s", 0.0))
-                cur_s1 = float(ent.get("end_s", cur_s0 + 1.5))
-                new_s0 = max(0.0, float(op.get("start_s", cur_s0)))
-                new_s1 = float(op.get("end_s", cur_s1))
+                spd = max(0.25, min(2.0, float(ent.get("speed", 1.0))))
+                cur_out = float(ent.get("out_duration_s") or 1.5)
+                new_out = max(0.4, min(12.0, cur_out + delta_s))
+                s0 = float(ent.get("start_s", 0.0))
                 _, by_path = _catalog_map()
                 clip_info = by_path.get(str(ent.get("source") or "")) or {}
-                clip_dur = clip_info.get("duration_s")
-                if clip_dur:
-                    cd = float(clip_dur)
-                    new_s1 = min(new_s1, cd)
-                    if new_s0 > cd - 0.2:
-                        new_s0 = max(0.0, cd - 0.2)
-                if new_s1 < new_s0 + 0.2:
-                    new_s1 = new_s0 + 0.2
-                s0_spd = float(ent.get("speed_start", ent.get("speed", 1.0)))
-                s1_spd = float(ent.get("speed_end", ent.get("speed", s0_spd)))
-                avg_spd = max(0.25, min(4.0, 0.5 * (s0_spd + s1_spd)))
-                out_d = float(op.get("out_duration_s", (new_s1 - new_s0) / avg_spd))
-                ent["start_s"] = round(new_s0, 3)
-                ent["end_s"] = round(new_s1, 3)
-                ent["out_duration_s"] = round(max(0.25, min(30.0, out_d)), 3)
-            elif kind == "split":
-                idx = int(op["index"])
-                if not (0 <= idx < len(entries)):
-                    raise ValueError(f"entry index {idx} out of range")
-                orig = entries[idx]
-                cur_s0 = float(orig.get("start_s", 0.0))
-                cur_s1 = float(orig.get("end_s", cur_s0 + 2.0))
-                out_d = float(orig.get("out_duration_s") or max(0.5, cur_s1 - cur_s0))
-                if out_d < 0.6:
-                    raise ValueError("Cut is too short to split (minimum 0.6s).")
-                offset = max(0.25, min(out_d - 0.25, float(op.get("at_offset_s", out_d * 0.5))))
-                mid_src = cur_s0 + (cur_s1 - cur_s0) * (offset / out_d)
-                left = copy.deepcopy(orig)
-                left["start_s"] = round(cur_s0, 3)
-                left["end_s"] = round(mid_src, 3)
-                left["out_duration_s"] = round(offset, 3)
-                right = copy.deepcopy(orig)
-                right["start_s"] = round(mid_src, 3)
-                right["end_s"] = round(cur_s1, 3)
-                right["out_duration_s"] = round(out_d - offset, 3)
-                right["transition_in"] = {"kind": "cut", "duration_s": 0.0}
-                entries[idx] = left
-                entries.insert(idx + 1, right)
+                max_dur = float(clip_info.get("duration_s") or (s0 + new_out * spd + 1.0))
+                needed_src = new_out * spd
+                if s0 + needed_src > max_dur:
+                    new_out = max(0.4, (max_dur - s0) / spd)
+                ent["out_duration_s"] = round(new_out, 3)
+                ent["end_s"] = round(min(max_dur, s0 + new_out * spd), 3)
             elif kind == "set_speed":
                 idx = int(op["index"])
                 if not (0 <= idx < len(entries)):
@@ -1347,6 +1316,57 @@ class SelectionService:
                 if not (0 <= idx < len(entries)):
                     raise ValueError(f"entry index {idx} out of range")
                 entries[idx]["audio_spotlight"] = not bool(entries[idx].get("audio_spotlight", False))
+            elif kind == "set_stabilize":
+                from aftermovie.render.stabilize import normalize_stabilize_mode
+
+                mode = normalize_stabilize_mode(op.get("mode", "quik"))
+                apply_all = bool(op.get("all", False))
+                if apply_all:
+                    updated["stabilize_mode"] = mode
+                    for ent in entries:
+                        if ent.get("is_still"):
+                            continue
+                        ent["stabilize"] = mode != "off"
+                        ent["stabilize_mode"] = mode
+                else:
+                    idx = int(op["index"])
+                    if not (0 <= idx < len(entries)):
+                        raise ValueError(f"entry index {idx} out of range")
+                    entries[idx]["stabilize"] = mode != "off"
+                    entries[idx]["stabilize_mode"] = mode
+            elif kind == "quik_smooth":
+                from aftermovie.render.stabilize import normalize_stabilize_mode
+
+                mode = normalize_stabilize_mode(op.get("mode", "quik"))
+                slow_wild = bool(op.get("slow_wild", True))
+                updated["stabilize_mode"] = mode
+                updated["transitions"] = "soft"
+                _, by_path = _catalog_map()
+                for i_ent, ent in enumerate(entries):
+                    if ent.get("is_still"):
+                        continue
+                    ent["stabilize"] = mode != "off"
+                    ent["stabilize_mode"] = mode
+                    # Turn jarring whips / abrupt mid-sequence cuts into silky Quik crossfades.
+                    if i_ent > 0:
+                        tr = ent.get("transition_in")
+                        tr_kind = tr.get("kind") if isinstance(tr, dict) else "cut"
+                        if tr_kind in ("whip", "cut"):
+                            ent["transition_in"] = {"kind": "crossfade", "duration_s": 0.4}
+                    # GoPro Quik secret on 50/60fps footage: gently slow wild gyro_spin
+                    # cuts to 0.65x so shaky motion becomes silky cinematic glide.
+                    if slow_wild and "gyro_spin" in (ent.get("reasons") or []):
+                        clip_info = by_path.get(str(ent.get("source") or "")) or {}
+                        src_fps = float(clip_info.get("fps") or 0.0)
+                        cur_spd = float(ent.get("speed_start") or ent.get("speed") or 1.0)
+                        if src_fps >= 45.0 and cur_spd >= 0.9:
+                            spd = 0.65
+                            ent["speed"] = spd
+                            ent["speed_start"] = spd
+                            ent["speed_end"] = spd
+                            out_d = float(ent.get("out_duration_s") or 1.8)
+                            s0 = float(ent.get("start_s", 0.0))
+                            ent["end_s"] = round(s0 + out_d * spd, 3)
             elif kind == "swap":
                 idx = int(op["index"])
                 if not (0 <= idx < len(entries)):
@@ -1356,35 +1376,30 @@ class SelectionService:
                 used_srcs = {str(e.get("source")) for e in entries}
                 alt_clip: dict[str, Any] | None = None
                 if isinstance(cat, dict) and cat.get("clips"):
-                    # Prefer an unused clip from the catalog, then any different clip.
                     unused = [
                         c for c in cat["clips"]
                         if isinstance(c, dict) and str(c.get("path")) not in used_srcs
                         and float(c.get("duration_s") or 0.0) >= 0.6
                     ]
-                    pool = unused or [
-                        c for c in cat["clips"]
-                        if isinstance(c, dict) and str(c.get("path")) != str(ent.get("source"))
-                        and float(c.get("duration_s") or 0.0) >= 0.6
-                    ]
-                    if pool:
+                    if unused:
                         # Score quick peak from motion/hilights/favorites; cycle via swap_rank.
                         rank_idx = int(ent.get("_swap_rank", 0))
-                        pool.sort(
+                        unused.sort(
                             key=lambda c: (
                                 10.0 if c.get("hilight_tags_ms") else 0.0
                             ) + max((float(v) for v in (c.get("motion_energy") or [0.0])), default=0.0),
                             reverse=True,
                         )
-                        alt_clip = pool[rank_idx % len(pool)]
+                        alt_clip = unused[rank_idx % len(unused)]
                 if alt_clip is None:
-                    # Fallback when no catalog on disk: scan folder sources directly.
+                    # Fallback when no catalog on disk: scan folder sources for unused clips only.
                     folder_rows = self.list_sources()
                     alt_rows = [r for r in folder_rows if r.selected and r.path not in used_srcs]
                     if not alt_rows:
-                        alt_rows = [r for r in folder_rows if r.selected and r.path != ent.get("source")]
-                    if not alt_rows:
-                        raise ValueError("No alternative clips available to swap.")
+                        raise ValueError(
+                            "All selected clips are already in the timeline — "
+                            "remove a cut or select more clips in the library to swap without duplicates."
+                        )
                     rank_idx = int(ent.get("_swap_rank", 0))
                     chosen = alt_rows[rank_idx % len(alt_rows)]
                     alt_clip = {"path": chosen.path, "duration_s": chosen.duration_s or 2.5}
@@ -1475,6 +1490,84 @@ class SelectionService:
                         "duration_s": 2.0,
                     })
                 updated["titles"] = new_titles
+            elif kind == "deduplicate":
+                from aftermovie.analyze.duplicates import signature_distance
+
+                vis_thresh = int(op.get("visual_threshold", 14))
+                _, by_path = _catalog_map()
+                orig_total = sum(float(e.get("out_duration_s") or 1.5) for e in entries)
+
+                # Step 1: Drop exact duplicate source files (keep pinned or highest-scored entry).
+                best_idx_by_src: dict[str, int] = {}
+                for i_e, e in enumerate(entries):
+                    src_key = str(e.get("origin_still") or e.get("source") or "")
+                    if not src_key:
+                        continue
+                    prev_i = best_idx_by_src.get(src_key)
+                    if prev_i is None:
+                        best_idx_by_src[src_key] = i_e
+                    else:
+                        prev_e = entries[prev_i]
+                        prev_rank = (1 if prev_e.get("pinned") else 0, float(prev_e.get("score") or 0.0))
+                        cur_rank = (1 if e.get("pinned") else 0, float(e.get("score") or 0.0))
+                        if cur_rank > prev_rank:
+                            best_idx_by_src[src_key] = i_e
+
+                keep_indices = set(best_idx_by_src.values())
+                deduped = [e for i_e, e in enumerate(entries) if i_e in keep_indices]
+
+                # Step 2: Optionally prune visually near-identical twins via catalog phash distance.
+                if vis_thresh > 0 and len(deduped) > 1:
+                    kept_vis: list[dict[str, Any]] = []
+                    kept_hashes: list[tuple[int, str, bool, float]] = []
+                    for e in deduped:
+                        src_p = str(e.get("source") or "")
+                        c_info = by_path.get(src_p) or by_path.get(str(e.get("origin_still") or "")) or {}
+                        ph = c_info.get("phash")
+                        is_pin = bool(e.get("pinned"))
+                        sc_val = float(e.get("score") or 0.0)
+                        if not ph or is_pin:
+                            kept_vis.append(e)
+                            if ph:
+                                kept_hashes.append((len(kept_vis) - 1, str(ph), is_pin, sc_val))
+                            continue
+                        twin_pos = None
+                        for pos, prev_ph, prev_pin, prev_sc in kept_hashes:
+                            dist = signature_distance(str(ph), prev_ph)
+                            if dist is not None and dist <= vis_thresh:
+                                twin_pos = (pos, prev_pin, prev_sc)
+                                break
+                        if twin_pos is None:
+                            kept_vis.append(e)
+                            kept_hashes.append((len(kept_vis) - 1, str(ph), is_pin, sc_val))
+                        else:
+                            pos, prev_pin, prev_sc = twin_pos
+                            if not prev_pin and sc_val > prev_sc:
+                                kept_vis[pos] = e
+                                for hi in range(len(kept_hashes)):
+                                    if kept_hashes[hi][0] == pos:
+                                        kept_hashes[hi] = (pos, str(ph), is_pin, sc_val)
+                                        break
+                    deduped = kept_vis
+
+                # Gently stretch remaining clips to preserve the target timeline length (capped at 6s).
+                if deduped and len(deduped) < len(entries) and orig_total > 0:
+                    new_total = sum(float(e.get("out_duration_s") or 1.5) for e in deduped)
+                    if 0 < new_total < orig_total:
+                        ratio = min(1.8, orig_total / new_total)
+                        for e in deduped:
+                            c_info = by_path.get(str(e.get("source") or "")) or {}
+                            max_src = float(c_info.get("duration_s") or 30.0)
+                            spd = max(0.25, float(e.get("speed_start") or e.get("speed") or 1.0))
+                            s0 = float(e.get("start_s") or 0.0)
+                            cur_out = float(e.get("out_duration_s") or 1.5)
+                            target_out = min(6.0, cur_out * ratio)
+                            avail_out = max(cur_out, (max_src - s0) / spd)
+                            final_out = round(min(target_out, avail_out), 3)
+                            e["out_duration_s"] = final_out
+                            e["end_s"] = round(min(max_src, s0 + final_out * spd), 3)
+
+                entries = deduped
             elif kind == "exclude_source":
                 src = str(op.get("source") or "")
                 entries = [

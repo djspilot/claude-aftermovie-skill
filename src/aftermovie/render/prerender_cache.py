@@ -230,7 +230,11 @@ class PrerenderCache:
             # Opening breath / outro fade — same span with/without fades differs.
             f"{float(entry.get('fade_in_s') or 0.0):.3f}",
             f"{float(entry.get('fade_out_s') or 0.0):.3f}",
-            "stab" if entry.get("stabilize") else "",
+            (
+                f"stab:{entry.get('stabilize_mode') or 'quik'}"
+                if (entry.get("stabilize") or (entry.get("stabilize_mode") not in (None, "", "off", False)))
+                else ""
+            ),
         ]
         seed = "|".join(parts)
         return hashlib.sha1(seed.encode("utf-8")).hexdigest()

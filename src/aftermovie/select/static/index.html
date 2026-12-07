@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aftermovie Studio</title>
-  <link rel="stylesheet" href="style.css?v=18">
+  <link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
   <header class="topbar">
@@ -135,7 +135,7 @@
         </label>
         <label class="check"
                title="Pure capture-time order: no best-shot opener or top-picks ending.">
-          <input id="strict-chrono" type="checkbox">
+          <input id="strict-chrono" type="checkbox" checked>
           <span>Strict timeline</span>
         </label>
         <label class="check"
@@ -254,6 +254,8 @@
           <span id="plan-meta" class="plan-meta" aria-live="polite"></span>
         </div>
         <div class="plan-header-actions">
+          <button id="plan-sort-time-btn" class="btn ghost hidden" type="button"
+                  title="Sort all cuts strictly chronologically using real capture time (GoPro GPSU / iPhone QuickTime / EXIF — undoable with ⌘Z)">🕒 Sort by Time</button>
           <button id="plan-dedupe-btn" class="btn ghost hidden" type="button"
                   title="Remove duplicate source clips and near-identical visual twins from this timeline (undoable with ⌘Z)">🧹 Deduplicate</button>
           <button id="plan-undo-btn" class="btn ghost hidden" type="button" disabled
@@ -705,6 +707,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=18" defer></script>
+  <script src="app.js?v=19" defer></script>
 </body>
 </html>

@@ -92,7 +92,7 @@ class AnalyzeCache:
     # Bump when the ANALYZER changes what it extracts (new ClipInfo fields,
     # different captured_at strategy, ...) so every stale entry misses and
     # re-analyzes — nobody remembers to --force-reanalyze.
-    SCHEMA_VERSION = 4  # v4: nested GPMF, silence-aligned audio, sub-IFD EXIF, HEIC quality
+    SCHEMA_VERSION = 5  # v5: GoPro GPSU atomic UTC + Apple QuickTime creationdate timezone fix
 
     def key_for(self, path: Path) -> str:
         """SHA1 over `schema | abs_path | mtime_ns | size`.

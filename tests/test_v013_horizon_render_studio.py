@@ -280,8 +280,67 @@ def test_v013_studio_ui_contracts():
     # Regression guard: playback must NEVER call tile.scrollIntoView (which scrolls the page vertically).
     assert "tile.scrollIntoView" not in js
     assert 'id="shortcuts-modal"' in html
+    assert 'id="plan-sort-time-btn"' in html
+    assert 'id="strict-chrono" type="checkbox" checked' in html
+    assert "sort_chronological" in js
+    assert "planSortTimeBtn" in js
     assert "stab-crop" in js
     css = (repo / "src/aftermovie/select/static/style.css").read_text(encoding="utf-8")
     assert "height: 100dvh;" in css
     assert "overflow: hidden;" in css
     assert "container-type: size;" in css
+
+
+def test_sort_chronological_plan_op_reprobes_fresh_timestamps(tmp_path: Path):
+    """v0.13.3: `sort_chronological` re-probes disk capture times (including GoPro
+    GPMF GPSU) so an already-generated out-of-order plan snaps into exact
+    chronological order with intra-clip start_s ascending."""
+    from datetime import datetime, timezone
+    import struct
+    from aftermovie.select.plan_ops import apply_plan_ops
+
+    def _box(kind: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+    def _gopro_mp4(gpsu_str: bytes) -> bytes:
+        gpmd = (
+            b"DEVC\x00\x00\x00\x00"
+            + b"GPSFL" + bytes([4, 0, 1]) + struct.pack(">I", 3)
+            + b"GPSUU" + bytes([16, 0, 1]) + gpsu_str
+        )
+        ftyp = _box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+        off = len(ftyp) + 8
+        mdat = _box(b"mdat", gpmd)
+        stsd = _box(b"stsd", b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10gpmd\x00\x00\x00\x00")
+        stsz = _box(b"stsz", struct.pack(">IIII", 0, 0, 1, len(gpmd)))
+        stco = _box(b"stco", struct.pack(">III", 0, 1, off))
+        moov = _box(b"moov", _box(b"trak", _box(b"mdia", _box(b"minf", _box(b"stbl", stsd + stsz + stco)))))
+        return ftyp + mdat + moov
+
+    early_gp = tmp_path / "GX010001.MP4"
+    late_gp = tmp_path / "GX010002.MP4"
+    early_gp.write_bytes(_gopro_mp4(b"261202100000.000"))
+    late_gp.write_bytes(_gopro_mp4(b"261202150000.000"))
+
+    # Intentionally scrambled order AND wrong stale captured_at values.
+    plan = {
+        "entries": [
+            {"source": str(late_gp), "start_s": 0.0, "end_s": 2.0, "out_duration_s": 2.0, "captured_at": 100.0},
+            {"source": str(early_gp), "start_s": 12.0, "end_s": 14.0, "out_duration_s": 2.0, "captured_at": 999.0},
+            {"source": str(early_gp), "start_s": 2.0, "end_s": 4.0, "out_duration_s": 2.0, "captured_at": 999.0},
+        ],
+    }
+    updated = apply_plan_ops(
+        plan,
+        [{"op": "sort_chronological"}],
+        catalog_lookup=lambda: ([], {}),
+        list_sources=lambda: [],
+    )
+    entries = updated["entries"]
+    assert [(e["source"], e["start_s"]) for e in entries] == [
+        (str(early_gp), 2.0),
+        (str(early_gp), 12.0),
+        (str(late_gp), 0.0),
+    ]
+    assert entries[0]["captured_at"] == datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert entries[2]["captured_at"] == datetime(2026, 12, 2, 15, 0, 0, tzinfo=timezone.utc).timestamp()

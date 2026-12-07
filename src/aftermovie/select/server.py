@@ -250,7 +250,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "engine": "python",
-                        "version": "0.13.0",
+                        "version": "0.13.1",
                         "live_lut": True,
                         "waveform": True,
                         "filmstrip": True,
@@ -1021,10 +1021,11 @@ class HybridRustSelectServer:
                     self.port = int(bound.rsplit(":", 1)[1].rstrip("/"))
                     return
             if self._proc.poll() is not None:
+                rc = self._proc.returncode
                 err = self._proc.stderr.read() if self._proc.stderr else ""
                 self.stop()
                 raise RuntimeError(
-                    f"aftermovie-editor exited early ({self._proc.returncode}): {err.strip()}"
+                    f"aftermovie-editor exited early ({rc}): {err.strip()}"
                 )
             time.sleep(0.02)
         self.stop()

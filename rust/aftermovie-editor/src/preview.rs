@@ -205,6 +205,7 @@ impl PreviewEngine {
                     fps: 25.0,
                     zoom: 1.0,
                     frames: Vec::new(),
+                    source: Some("off".to_string()),
                 },
                 true,
             ));
@@ -549,6 +550,96 @@ impl PreviewEngine {
             return false;
         }
         true
+    }
+
+    /// Generate or load a cached 8-frame horizontal JPEG contact filmstrip (`960x68`)
+    /// for instant trim/slip scrubbing in the right-hand Studio clip editor.
+    pub async fn get_or_build_filmstrip(
+        &self,
+        src: &Path,
+        dur_hint_s: Option<f64>,
+    ) -> Option<Vec<u8>> {
+        let resolved = src.canonicalize().unwrap_or_else(|_| src.to_path_buf());
+        let (mtime_ns, size) = file_sig(&resolved);
+        let key = sha1_hex16(&format!("strip8-v1|{}|{}|{}", resolved.display(), mtime_ns, size));
+        let out_path = self.cache_dir.join(format!("strip_{key}.jpg"));
+        if let Ok(bytes) = tokio::fs::read(&out_path).await {
+            if bytes.len() >= 128 {
+                return Some(bytes);
+            }
+        }
+
+        let _permit = self.fg_sem.acquire().await.ok()?;
+        if let Ok(bytes) = tokio::fs::read(&out_path).await {
+            if bytes.len() >= 128 {
+                return Some(bytes);
+            }
+        }
+
+        let dur = dur_hint_s
+            .filter(|d| *d > 0.2)
+            .or_else(|| crate::mp4_probe::quick_probe_mp4(&resolved).duration_s)
+            .unwrap_or(8.0)
+            .clamp(0.4, 3600.0);
+        let fps = (8.0 / dur).clamp(0.05, 16.0);
+        let vf = format!(
+            "fps={fps:.4},scale=120:68:force_original_aspect_ratio=increase,crop=120:68,tile=8x1"
+        );
+        let tmp = self
+            .cache_dir
+            .join(format!(".strip_{key}.{}.jpg", std::process::id()));
+
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&resolved)
+            .args([
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "6",
+                "-update",
+                "1",
+            ])
+            .arg(&tmp)
+            .output()
+            .await
+            .ok();
+
+        let ok = status
+            .as_ref()
+            .is_some_and(|o| o.status.success())
+            && is_nonempty_file(&tmp, 128).await;
+
+        if !ok {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            // Fallback: single-frame scaled thumbnail (works for stills & ultra-short clips).
+            let fb = Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-i"])
+                .arg(&resolved)
+                .args([
+                    "-vf",
+                    "scale=120:68:force_original_aspect_ratio=increase,crop=120:68",
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "6",
+                    "-update",
+                    "1",
+                ])
+                .arg(&tmp)
+                .output()
+                .await
+                .ok();
+            if !fb.is_some_and(|o| o.status.success()) || !is_nonempty_file(&tmp, 128).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return None;
+            }
+        }
+
+        let _ = tokio::fs::rename(&tmp, &out_path).await;
+        tokio::fs::read(&out_path).await.ok()
     }
 }
 

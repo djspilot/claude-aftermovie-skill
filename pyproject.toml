@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aftermovie"
-version = "0.11.0"
+version = "0.12.0"
 description = "GoPro-style beat-synced aftermovie generator — point at a folder + song, get a polished MP4. Claude Code skill with MCP server and local web GUI."
 readme = "README.md"
 requires-python = ">=3.10,<3.13"

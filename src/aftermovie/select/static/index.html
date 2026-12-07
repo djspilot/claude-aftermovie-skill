@@ -287,6 +287,7 @@
                 <video id="live-deck-a" class="live-deck" playsinline preload="auto"></video>
                 <video id="live-deck-b" class="live-deck" playsinline preload="auto"></video>
                 <img id="live-still" class="live-still hidden" alt="">
+                <canvas id="live-lut-canvas" class="live-lut-canvas hidden" aria-hidden="true"></canvas>
                 <div id="live-black-veil" class="live-black-veil" aria-hidden="true"></div>
                 <div id="live-title-overlay" class="live-title-overlay hidden" aria-hidden="true">
                   <div id="live-title-main" class="live-title-main"></div>
@@ -328,6 +329,7 @@
             <div id="live-scrubber" class="live-scrubber" role="slider" tabindex="0"
                  aria-label="Live timeline scrubber" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
               <div id="live-scrubber-segments" class="live-scrubber-segments"></div>
+              <canvas id="live-scrubber-waveform" class="live-scrubber-waveform" aria-hidden="true"></canvas>
               <div id="live-scrubber-playhead" class="live-scrubber-playhead"></div>
             </div>
 
@@ -339,6 +341,10 @@
               <label class="check live-opt" title="Stream baked 480p Rust-cached cut segments instead of direct source files + GPU stabilization">
                 <input id="live-proxy-mode" type="checkbox">
                 <span>Rust 480p proxy</span>
+              </label>
+              <label class="check live-opt" title="Apply real-time WebGL 3D-LUT (.cube) color grading directly on the studio monitor">
+                <input id="live-lut-enabled" type="checkbox" checked>
+                <span>🎨 Live LUT</span>
               </label>
             </div>
           </div>
@@ -370,6 +376,11 @@
                 <button id="qe-slip-back" class="btn ghost qe-btn" type="button" title="Slip 0.5s earlier (J)">‹ -0.5s</button>
                 <button id="qe-slip-fwd" class="btn ghost qe-btn" type="button" title="Slip 0.5s later (L)">+0.5s ›</button>
                 <button id="qe-slip-fwd-lg" class="btn ghost qe-btn" type="button" title="Slip 1.0s later">+1s »</button>
+              </div>
+              <div id="qe-filmstrip-wrap" class="qe-filmstrip-wrap hidden"
+                   title="Click anywhere on the 8-frame filmstrip to jump this cut to that moment">
+                <img id="qe-filmstrip" class="qe-filmstrip" alt="Clip 8-frame filmstrip">
+                <div id="qe-filmstrip-window" class="qe-filmstrip-window"></div>
               </div>
             </div>
 
@@ -432,13 +443,16 @@
               </div>
             </div>
 
-            <!-- Audio Spotlight & Swap Shot -->
+            <!-- Audio Spotlight, Split & Swap Shot -->
             <div class="editor-section editor-actions-row">
               <button id="qe-spotlight" class="btn ghost qe-action-btn" type="button" title="Duck music so this clip's audio stands out">
-                🎙️ Audio Spotlight
+                🎙️ Spotlight
+              </button>
+              <button id="qe-split" class="btn ghost qe-action-btn" type="button" title="Split active cut into two halves at the playhead (S)">
+                ✂ Split
               </button>
               <button id="qe-swap" class="btn ghost qe-action-btn" type="button" title="Replace this cut with the next best unused clip">
-                🔀 Swap Shot
+                🔀 Swap
               </button>
             </div>
 

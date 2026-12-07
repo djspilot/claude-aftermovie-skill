@@ -117,22 +117,53 @@ cfg_out.write_text(json.dumps({
 }, indent=2), encoding="utf-8")
 PYEOF
 
-# ---- Optional Rust editor server (fast native axum/tokio backend) -----------
+# ---- Optional Rust editor server (prebuilt GitHub Release or local cargo) ---
 RUST_MANIFEST="${SKILL_DIR}/rust/aftermovie-editor/Cargo.toml"
-if [ -f "${RUST_MANIFEST}" ]; then
+RUST_BIN="${DATA_DIR}/bin/aftermovie-editor"
+mkdir -p "${DATA_DIR}/bin"
+
+try_download_prebuilt_rust() {
+  local os arch asset url
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  if [ "${os}" = "Darwin" ] && [ "${arch}" = "arm64" ]; then
+    asset="aftermovie-editor-macos-arm64"
+  elif [ "${os}" = "Linux" ] && [ "${arch}" = "x86_64" ]; then
+    asset="aftermovie-editor-linux-x86_64"
+  else
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    return 1
+  fi
+  url="https://github.com/djspilot/claude-aftermovie-skill/releases/latest/download/${asset}"
+  echo "    Rust UI:  downloading prebuilt ${asset}..."
+  if curl -fsSL --connect-timeout 5 --max-time 60 "${url}" -o "${RUST_BIN}.tmp"; then
+    chmod +x "${RUST_BIN}.tmp"
+    if "${RUST_BIN}.tmp" --version >/dev/null 2>&1; then
+      mv "${RUST_BIN}.tmp" "${RUST_BIN}"
+      echo "    Rust UI:  ${RUST_BIN} (prebuilt ready)"
+      return 0
+    fi
+    rm -f "${RUST_BIN}.tmp"
+  fi
+  return 1
+}
+
+if [ "${AFTERMOVIE_SKIP_PREBUILT:-0}" != "1" ] && try_download_prebuilt_rust; then
+  true
+elif [ -f "${RUST_MANIFEST}" ]; then
   if command -v cargo >/dev/null 2>&1; then
     echo "    Building native Rust editor server (aftermovie-editor)..."
     if cargo build --release --manifest-path "${RUST_MANIFEST}" --quiet; then
-      mkdir -p "${DATA_DIR}/bin"
-      cp "${SKILL_DIR}/rust/aftermovie-editor/target/release/aftermovie-editor" \
-         "${DATA_DIR}/bin/aftermovie-editor"
-      chmod +x "${DATA_DIR}/bin/aftermovie-editor"
-      echo "    Rust UI:  ${DATA_DIR}/bin/aftermovie-editor (ready)"
+      cp "${SKILL_DIR}/rust/aftermovie-editor/target/release/aftermovie-editor" "${RUST_BIN}"
+      chmod +x "${RUST_BIN}"
+      echo "    Rust UI:  ${RUST_BIN} (compiled locally)"
     else
       echo "    ! Rust editor build failed — aftermovie select will use the Python server."
     fi
   else
-    echo "    Rust UI:  cargo not found (optional — install rustup for native Rust editor speed)"
+    echo "    Rust UI:  no prebuilt binary or cargo found — aftermovie select will use Python server."
   fi
 fi
 

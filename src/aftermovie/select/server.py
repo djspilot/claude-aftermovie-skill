@@ -247,7 +247,25 @@ class _Handler(BaseHTTPRequestHandler):
                 self._serve_media_file(out_path)
                 return
             if route == "/api/engine":
-                self._send_json({"engine": "python", "version": "0.11.0"})
+                self._send_json(
+                    {
+                        "engine": "python",
+                        "version": "0.12.0",
+                        "live_lut": True,
+                        "waveform": True,
+                        "filmstrip": True,
+                    }
+                )
+                return
+            m = re.match(r"^/api/lut/([A-Za-z0-9_\-]+)$", route)
+            if m:
+                self._serve_lut(m.group(1))
+                return
+            if route == "/api/media/waveform":
+                self._serve_waveform(parsed.query)
+                return
+            if route == "/api/media/filmstrip":
+                self._serve_filmstrip(parsed.query)
                 return
             if route == "/api/media/clip":
                 self._serve_clip_media(parsed.query)
@@ -403,7 +421,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(payload)
 
     def _serve_plan(self) -> None:
-        plan = self.service.latest_plan()
+        plan = self.service.latest_plan() or self.service._active_plan
         if plan is None:
             self._send_json({"error": "no_plan"}, status=404)
             return
@@ -417,6 +435,134 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not_found"}, status=404)
             return
         self._send_bytes(body, "image/jpeg")
+
+    def _serve_lut(self, name: str) -> None:
+        from aftermovie.config import resolve_lut
+
+        lut_path = resolve_lut(name)
+        if lut_path is None or not lut_path.is_file():
+            self._send_json({"error": "lut_not_found", "name": name}, status=404)
+            return
+        size = 0
+        data: list[float] = []
+        for raw_line in lut_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("LUT_3D_SIZE"):
+                try:
+                    size = int(line.split()[1])
+                except (IndexError, ValueError):
+                    size = 0
+                continue
+            if line.startswith(("TITLE", "DOMAIN_MIN", "DOMAIN_MAX", "LUT_1D_SIZE")):
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    data.extend(
+                        (
+                            max(0.0, min(1.0, float(parts[0]))),
+                            max(0.0, min(1.0, float(parts[1]))),
+                            max(0.0, min(1.0, float(parts[2]))),
+                        )
+                    )
+                except ValueError:
+                    continue
+        if size < 2 or len(data) != size * size * size * 3:
+            self._send_json({"error": "invalid_lut", "name": name}, status=500)
+            return
+        self._send_json({"name": name, "size": size, "data": data})
+
+    def _serve_waveform(self, query: str) -> None:
+        import struct
+        import subprocess
+        from urllib.parse import parse_qs
+
+        song = self.service.song_default
+        if song is None or not Path(song).is_file():
+            self._send_json({"error": "no_song"}, status=404)
+            return
+        qs = parse_qs(query or "")
+        try:
+            buckets = max(64, min(1200, int((qs.get("buckets") or ["360"])[0])))
+        except ValueError:
+            buckets = 360
+        try:
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-i", str(song),
+                    "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1",
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            raw = res.stdout
+            n = len(raw) // 4
+            if res.returncode != 0 or n < 4:
+                self._send_json({"error": "waveform_failed"}, status=500)
+                return
+            samples = struct.unpack(f"<{n}f", raw[: n * 4])
+            raw_peaks: list[float] = []
+            max_v = 1e-6
+            for i in range(buckets):
+                lo = (i * n) // buckets
+                hi = min(n, max(lo + 1, ((i + 1) * n) // buckets))
+                pk = max((abs(s) for s in samples[lo:hi]), default=0.0)
+                if pk > max_v:
+                    max_v = pk
+                raw_peaks.append(pk)
+            peaks = [round(p / max_v, 3) for p in raw_peaks]
+            self._send_json(
+                {
+                    "path": str(song),
+                    "duration_s": round(n / 8000.0, 2),
+                    "peaks": peaks,
+                }
+            )
+        except Exception as exc:
+            self._send_json({"error": "waveform_failed", "detail": str(exc)}, status=500)
+
+    def _serve_filmstrip(self, query: str) -> None:
+        import subprocess
+        import tempfile
+        from urllib.parse import parse_qs
+
+        qs = parse_qs(query or "")
+        raw_path = (qs.get("path") or [None])[0]
+        if not raw_path:
+            self._send_json({"error": "missing path"}, status=400)
+            return
+        target = Path(raw_path).expanduser().resolve()
+        if not target.is_file() or not str(target).startswith(str(self.service.clips_root.resolve())):
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            dur = float((qs.get("duration") or ["8.0"])[0])
+        except ValueError:
+            dur = 8.0
+        fps = max(0.05, min(16.0, 8.0 / max(0.4, dur)))
+        vf = f"fps={fps:.4f},scale=120:68:force_original_aspect_ratio=increase,crop=120:68,tile=8x1"
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        try:
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-i", str(target),
+                    "-vf", vf, "-frames:v", "1", "-q:v", "6", "-update", "1",
+                    str(tmp_path),
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size >= 128:
+                self._send_bytes(tmp_path.read_bytes(), "image/jpeg")
+                return
+            self._send_json({"error": "filmstrip_failed"}, status=404)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def _serve_status(self, job_id: str) -> None:
         body = self.service.status(job_id)

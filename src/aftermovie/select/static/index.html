@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Aftermovie Studio</title>
-  <link rel="stylesheet" href="style.css?v=17">
+  <link rel="stylesheet" href="style.css?v=18">
 </head>
 <body>
   <header class="topbar">
@@ -669,6 +669,42 @@
     </div>
   </template>
 
-  <script src="app.js?v=17" defer></script>
+  <div id="shortcuts-modal" class="shortcuts-popover hidden" role="dialog" aria-labelledby="shortcuts-modal-title">
+    <div class="shortcuts-card">
+      <div class="shortcuts-head">
+        <h2 id="shortcuts-modal-title">Keyboard Shortcuts</h2>
+        <button id="shortcuts-close" class="btn ghost icon-btn" type="button" aria-label="Close shortcuts">✕</button>
+      </div>
+      <div class="shortcuts-grid">
+        <div class="shortcuts-col">
+          <h3>Playback &amp; Navigation</h3>
+          <div class="kbd-row"><kbd>Space</kbd> / <kbd>K</kbd><span>Play / Pause</span></div>
+          <div class="kbd-row"><kbd>[</kbd> <kbd>]</kbd> or <kbd>,</kbd> <kbd>.</kbd><span>Prev / Next cut</span></div>
+          <div class="kbd-row"><kbd>⇧←</kbd> <kbd>⇧→</kbd><span>Scrub ±2s</span></div>
+          <div class="kbd-row"><kbd>0</kbd> / <kbd>Home</kbd><span>Jump to 0:00</span></div>
+          <div class="kbd-row"><kbd>O</kbd><span>Loop active cut</span></div>
+        </div>
+        <div class="shortcuts-col">
+          <h3>Edit Active Cut</h3>
+          <div class="kbd-row"><kbd>J</kbd> / <kbd>L</kbd><span>Slip ±0.5s (<kbd>⇧</kbd> ±1s)</span></div>
+          <div class="kbd-row"><kbd>-</kbd> / <kbd>=</kbd><span>Trim ±0.25s (<kbd>⇧</kbd> ±0.5s)</span></div>
+          <div class="kbd-row"><kbd>S</kbd><span>Split cut at playhead</span></div>
+          <div class="kbd-row"><kbd>⌥←</kbd> <kbd>⌥→</kbd><span>Move cut earlier / later</span></div>
+          <div class="kbd-row"><kbd>⌫</kbd> / <kbd>Del</kbd><span>Remove active cut</span></div>
+        </div>
+        <div class="shortcuts-col">
+          <h3>Studio Toggles</h3>
+          <div class="kbd-row"><kbd>H</kbd><span>Cycle Stabilize / Horizon 360°</span></div>
+          <div class="kbd-row"><kbd>T</kbd><span>Cycle Transition In</span></div>
+          <div class="kbd-row"><kbd>V</kbd><span>Cycle Speed (0.5×–1.5×)</span></div>
+          <div class="kbd-row"><kbd>M</kbd> / <kbd>P</kbd> / <kbd>W</kbd><span>Spotlight / Pin / Swap</span></div>
+          <div class="kbd-row"><kbd>C</kbd> / <kbd>B</kbd><span>Toggle Live LUT / Beat Snap</span></div>
+          <div class="kbd-row"><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd><span>Undo / Redo</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=18" defer></script>
 </body>
 </html>

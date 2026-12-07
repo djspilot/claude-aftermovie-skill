@@ -279,6 +279,9 @@ def test_v013_studio_ui_contracts():
 
     # Regression guard: playback must NEVER call tile.scrollIntoView (which scrolls the page vertically).
     assert "tile.scrollIntoView" not in js
+    assert 'id="shortcuts-modal"' in html
+    assert "stab-crop" in js
     css = (repo / "src/aftermovie/select/static/style.css").read_text(encoding="utf-8")
     assert "height: 100dvh;" in css
     assert "overflow: hidden;" in css
+    assert "container-type: size;" in css

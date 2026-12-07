@@ -9,7 +9,7 @@
 //! Returns `None` on non-GoPro clips (iPhone, DJI, synthetic MP4s) so `stabilize.rs` falls back
 //! transparently to multi-core optical patch-tracking.
 
-use crate::stabilize::{gaussian_smooth_1d, preset_for, StabilizeCurve};
+use crate::stabilize::{exact_crop_zoom, gaussian_smooth_1d, preset_for, StabilizeCurve};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -97,10 +97,10 @@ pub fn compute_gyro_stabilize_curve(
     let sm_a = gaussian_smooth_1d(&traj_a, sigma_frames);
 
     let max_shift_norm = preset.max_crop_frac * 0.72;
+    let max_zoom = if mode == "horizon" { 2.20 } else { 1.48 };
+    let ar = 16.0_f64 / 9.0;
     let mut frames = Vec::with_capacity(n_out);
-    let mut peak_tx_norm = 0.0_f64;
-    let mut peak_ty_norm = 0.0_f64;
-    let mut peak_rot = 0.0_f64;
+    let mut zoom_req = 1.02_f64;
 
     for i in 0..n_out {
         let diff_x = sm_x[i] - traj_x[i];
@@ -111,17 +111,11 @@ pub fn compute_gyro_stabilize_curve(
         let ty_n = max_shift_norm * (diff_y / max_shift_norm.max(1e-4)).tanh();
         let ang = preset.max_rot_rad * (diff_a / preset.max_rot_rad.max(1e-4)).tanh();
 
-        peak_tx_norm = peak_tx_norm.max(tx_n.abs());
-        peak_ty_norm = peak_ty_norm.max(ty_n.abs());
-        peak_rot = peak_rot.max(ang.abs());
-
+        zoom_req = zoom_req.max(exact_crop_zoom(tx_n, ty_n, ang, ar, max_zoom));
         frames.push([(tx_n * 100.0) as f32, (ty_n * 100.0) as f32, ang as f32]);
     }
 
-    let aspect_rot_margin = 0.5 * peak_rot * (16.0 / 9.0 + 9.0 / 16.0) * 0.5;
-    let needed_margin = (peak_tx_norm.max(peak_ty_norm) * 1.18 + aspect_rot_margin)
-        .clamp(0.025, preset.max_crop_frac);
-    let zoom = (1.0 / (1.0 - 2.0 * needed_margin).max(0.75)) as f32;
+    let zoom = zoom_req as f32;
 
     Some(StabilizeCurve {
         mode: mode.to_string(),
@@ -243,12 +237,8 @@ fn build_cori_horizon_curve(
         let counter_roll = -smooth_roll[i];
         let tx_n = tx_series[i];
         let ty_n = ty_series[i];
-        // Exact inscribed-rectangle scale required so rotated 16:9 frame shows zero black corners.
-        let s = counter_roll.sin().abs();
-        let c = counter_roll.cos().abs();
-        let rot_zoom = (c + s * ar).max(c + s / ar).min(1.52);
-        let shift_zoom = 1.0 / (1.0 - 2.0 * tx_n.abs().max(ty_n.abs())).max(0.75);
-        max_zoom = max_zoom.max(rot_zoom * shift_zoom.min(1.15));
+        // Exact inscribed-rectangle zoom: zero black corners even at 45°-360° camera tilt!
+        max_zoom = max_zoom.max(exact_crop_zoom(tx_n, ty_n, counter_roll, ar, 2.25));
         frames.push([
             (tx_n * 100.0) as f32,
             (ty_n * 100.0) as f32,
@@ -259,7 +249,7 @@ fn build_cori_horizon_curve(
     StabilizeCurve {
         mode: "horizon".to_string(),
         fps,
-        zoom: max_zoom.clamp(1.04, 1.56) as f32,
+        zoom: max_zoom.clamp(1.04, 2.25) as f32,
         frames,
         source: Some("gpmf_cori_horizon".to_string()),
     }
@@ -844,6 +834,12 @@ mod tests {
         assert!(
             (mid_ang + tilt_rad).abs() < 0.08,
             "expected counter-roll ~-{tilt_rad:.3}, got {mid_ang:.3}"
+        );
+        // Exact inscribed-rectangle zoom at 45° on 16:9 must be >= 1.90x so ZERO black corners show!
+        assert!(
+            curve.zoom >= 1.90,
+            "expected zero-black-corner zoom >= 1.90 for 45° tilt, got {}",
+            curve.zoom
         );
         let _ = std::fs::remove_file(&tmp);
     }

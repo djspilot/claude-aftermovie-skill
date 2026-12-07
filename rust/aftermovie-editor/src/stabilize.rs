@@ -30,6 +30,26 @@ pub struct StabPreset {
     pub max_rot_rad: f64,
 }
 
+/// Compute the exact minimum zoom factor required so an output rectangle of aspect ratio
+/// `aspect` (`W/H`) inverse-mapped by rotation `-angle_rad` and normalized shift `(tx_norm, ty_norm)`
+/// stays strictly inside the source frame with zero black corners.
+pub(crate) fn exact_crop_zoom(
+    tx_norm: f64,
+    ty_norm: f64,
+    angle_rad: f64,
+    aspect: f64,
+    max_zoom: f64,
+) -> f64 {
+    let ar = aspect.clamp(0.5, 2.5);
+    let s = angle_rad.sin().abs();
+    let c = angle_rad.cos().abs();
+    let denom_x = (1.0 - 2.0 * tx_norm.abs()).max(0.55);
+    let denom_y = (1.0 - 2.0 * ty_norm.abs()).max(0.55);
+    let zx = (c + s / ar) / denom_x;
+    let zy = (c + s * ar) / denom_y;
+    (zx.max(zy) * 1.015).clamp(1.0, max_zoom)
+}
+
 pub fn preset_for(mode: &str) -> Option<StabPreset> {
     match mode {
         "gentle" => Some(StabPreset {
@@ -366,9 +386,9 @@ pub fn compute_curve_from_gray(
     let hf = h as f64;
 
     let mut frames = Vec::with_capacity(n);
-    let mut peak_tx_norm = 0.0_f64;
-    let mut peak_ty_norm = 0.0_f64;
-    let mut peak_rot = 0.0_f64;
+    let mut zoom_req = 1.02_f64;
+    let max_zoom = if mode == "horizon" { 2.20 } else { 1.48 };
+    let aspect = wf / hf.max(1.0);
 
     for i in 0..n {
         let diff_x_norm = (sm_x[i] - traj_x[i]) / wf;
@@ -379,18 +399,13 @@ pub fn compute_curve_from_gray(
         let ty_n = max_shift_norm * (diff_y_norm / max_shift_norm.max(1e-4)).tanh();
         let ang = preset.max_rot_rad * (diff_a / preset.max_rot_rad.max(1e-4)).tanh();
 
-        peak_tx_norm = peak_tx_norm.max(tx_n.abs());
-        peak_ty_norm = peak_ty_norm.max(ty_n.abs());
-        peak_rot = peak_rot.max(ang.abs());
+        zoom_req = zoom_req.max(exact_crop_zoom(tx_n, ty_n, ang, aspect, max_zoom));
 
         // Express tx/ty in CSS percentage of stage size (`* 100.0`).
         frames.push([(tx_n * 100.0) as f32, (ty_n * 100.0) as f32, ang as f32]);
     }
 
-    let aspect_rot_margin = 0.5 * peak_rot * (wf / hf + hf / wf) * 0.5;
-    let needed_margin = (peak_tx_norm.max(peak_ty_norm) * 1.18 + aspect_rot_margin)
-        .clamp(0.025, preset.max_crop_frac);
-    let zoom = (1.0 / (1.0 - 2.0 * needed_margin).max(0.75)) as f32;
+    let zoom = zoom_req as f32;
 
     StabilizeCurve {
         mode: mode.to_string(),

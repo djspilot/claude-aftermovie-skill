@@ -72,6 +72,8 @@
     selectAll: $("#select-all"),
     deselectAll: $("#deselect-all"),
     shortcutsBtn: $("#shortcuts-btn"),
+    shortcutsModal: $("#shortcuts-modal"),
+    shortcutsClose: $("#shortcuts-close"),
     gridSearch: $("#grid-search"),
     generatePlanBtn: $("#generate-plan-btn"),
     render: $("#render"),
@@ -2724,6 +2726,11 @@
     const useGpuStab = Boolean(
       !slot.isStill && act && !act.isProxy && slot.stabilizeMode && slot.stabilizeMode !== "off",
     );
+    if (els.liveStage) {
+      const stageAspect = (els.aspect && els.aspect.value) || (currentPlan && currentPlan.aspect) || "16:9";
+      const isPortrait = slot.srcH > slot.srcW && slot.srcW > 0;
+      els.liveStage.classList.toggle("stab-crop", useGpuStab && !(stageAspect === "16:9" && isPortrait));
+    }
     const srcElapsedForStab = localT * ((slot.speedStart + curSpeed) * 0.5);
     const inTransition = idx > 0
       && slot.transitionKind !== "cut"
@@ -3657,8 +3664,11 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
   }
 
-  function showShortcutsHelp() {
-    toast("Shortcuts: Space play/pause live · [ / ] prev/next cut · J / L slip ±0.5s · ⌘Z undo · F fav · X exclude");
+  function showShortcutsHelp(toggleModal = true) {
+    toast("Shortcuts: Space/K play · [/] cuts · J/L slip · -/= trim · S split · H stab · T trans · V speed · ⌘Z undo");
+    if (toggleModal && els.shortcutsModal) {
+      els.shortcutsModal.classList.toggle("hidden");
+    }
   }
 
   async function setSong(path) {
@@ -4320,11 +4330,24 @@
   els.modalClose.addEventListener("click", closeModal);
   els.copyPath.addEventListener("click", copyPath);
   els.modal.addEventListener("click", (e) => { if (e.target === els.modal) closeModal(); });
+  if (els.shortcutsClose && els.shortcutsModal) {
+    els.shortcutsClose.addEventListener("click", () => els.shortcutsModal.classList.add("hidden"));
+    els.shortcutsModal.addEventListener("click", (e) => {
+      if (e.target === els.shortcutsModal) els.shortcutsModal.classList.add("hidden");
+    });
+  }
   document.addEventListener("keydown", (e) => {
+    const shortcutsOpen = Boolean(els.shortcutsModal && !els.shortcutsModal.classList.contains("hidden"));
     const modalOpen = !els.modal.classList.contains("hidden");
-    if (e.key === "Escape" && modalOpen) {
-      closeModal();
-      return;
+    if (e.key === "Escape") {
+      if (shortcutsOpen) {
+        els.shortcutsModal.classList.add("hidden");
+        return;
+      }
+      if (modalOpen) {
+        closeModal();
+        return;
+      }
     }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !modalOpen && !isEditableTarget(e.target)) {
       const k = e.key.toLowerCase();
@@ -4339,7 +4362,24 @@
         return;
       }
     }
-    if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+    if (e.metaKey || e.ctrlKey || isEditableTarget(e.target)) return;
+
+    // Alt+ArrowLeft / Alt+ArrowRight: reorder active cut earlier / later in timeline
+    if (e.altKey && !modalOpen && liveSchedule.length && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const idx = activeEditCutIndex();
+      if (e.key === "ArrowLeft" && idx > 0) {
+        e.preventDefault();
+        editPlan([{ op: "reorder", from_index: idx, to_index: idx - 1 }], idx - 1);
+        return;
+      }
+      if (e.key === "ArrowRight" && idx >= 0 && idx < liveSchedule.length - 1) {
+        e.preventDefault();
+        editPlan([{ op: "reorder", from_index: idx, to_index: idx + 1 }], idx + 1);
+        return;
+      }
+      return;
+    }
+    if (e.altKey) return;
 
     if (modalOpen) {
       if (e.key === " " && els.modalVideo && !els.modalVideo.classList.contains("hidden")) {
@@ -4352,13 +4392,15 @@
 
     if (e.key === "?") {
       e.preventDefault();
-      showShortcutsHelp();
+      showShortcutsHelp(true);
       return;
     }
-    if (e.key === " ") {
-      // Let focused buttons/thumb-wraps handle Space natively; otherwise toggle Live Preview (or song audio).
+
+    const kLower = e.key.toLowerCase();
+
+    if (e.key === " " || kLower === "k") {
       const activeTag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
-      if (activeTag === "BUTTON" || (document.activeElement && document.activeElement.classList.contains("thumb-wrap"))) {
+      if (e.key === " " && (activeTag === "BUTTON" || (document.activeElement && document.activeElement.classList.contains("thumb-wrap")))) {
         return;
       }
       if (liveSchedule.length) {
@@ -4373,24 +4415,135 @@
       }
       return;
     }
-    if ((e.key === "[" || e.key === "]") && liveSchedule.length) {
+    if ((e.key === "[" || e.key === "]" || e.key === "," || e.key === ".") && liveSchedule.length) {
       e.preventDefault();
       const cur = activeEditCutIndex();
-      const next = e.key === "[" ? Math.max(0, cur - 1) : Math.min(liveSchedule.length - 1, cur + 1);
+      const back = e.key === "[" || e.key === ",";
+      const next = back ? Math.max(0, cur - 1) : Math.min(liveSchedule.length - 1, cur + 1);
       jumpLivePreviewToCut(next, { preservePlay: true });
       return;
     }
-    if ((e.key === "j" || e.key === "J" || e.key === "l" || e.key === "L") && liveSchedule.length) {
+    if ((e.key === "0" || e.key === "Home") && liveSchedule.length) {
+      e.preventDefault();
+      seekLivePreview(0, { keepPlaying: livePlaying });
+      return;
+    }
+    if (kLower === "o" && liveSchedule.length) {
+      e.preventDefault();
+      if (els.liveLoopBtn) els.liveLoopBtn.click();
+      return;
+    }
+    if ((kLower === "j" || kLower === "l") && liveSchedule.length) {
       const idx = activeEditCutIndex();
       if (idx >= 0 && liveSchedule[idx] && !liveSchedule[idx].isStill) {
         e.preventDefault();
-        editPlan([{ op: "slip", index: idx, delta_s: (e.key === "j" || e.key === "J") ? -0.5 : 0.5 }], idx);
+        const step = e.shiftKey ? 1.0 : 0.5;
+        editPlan([{ op: "slip", index: idx, delta_s: kLower === "j" ? -step : step }], idx);
         return;
       }
     }
-    if ((e.key === "s" || e.key === "S") && liveSchedule.length) {
+    if ((e.key === "-" || e.key === "_" || e.key === "=" || e.key === "+") && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) {
+        e.preventDefault();
+        const shorter = e.key === "-" || e.key === "_";
+        const step = e.shiftKey ? 0.5 : 0.25;
+        editPlan([{ op: "trim", index: idx, delta_s: shorter ? -step : step }], idx);
+        return;
+      }
+    }
+    if (kLower === "s" && liveSchedule.length) {
       e.preventDefault();
       splitActiveCut();
+      return;
+    }
+    if ((e.key === "Backspace" || e.key === "Delete") && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) {
+        e.preventDefault();
+        editPlan([{ op: "remove_entry", index: idx }], Math.max(0, idx - 1));
+        toast(`Removed cut #${idx + 1} (⌘Z to undo)`);
+        return;
+      }
+    }
+    if (kLower === "h" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0 && liveSchedule[idx] && !liveSchedule[idx].isStill) {
+        e.preventDefault();
+        const order = ["off", "gentle", "quik", "locked", "horizon"];
+        const cur = liveSchedule[idx].stabilizeMode || "off";
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        editPlan([{ op: "set_stabilize", index: idx, mode: next }], idx);
+        toast(`Cut #${idx + 1} stabilization: ${next}`);
+        return;
+      }
+    }
+    if (kLower === "t" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx > 0 && liveSchedule[idx]) {
+        e.preventDefault();
+        const order = ["cut", "crossfade", "whip", "fadeblack"];
+        const cur = liveSchedule[idx].transitionKind || "cut";
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        editPlan([{ op: "set_transition", index: idx, kind: next }], idx);
+        toast(`Cut #${idx + 1} transition: ${next}`);
+        return;
+      }
+    }
+    if (kLower === "v" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0 && liveSchedule[idx] && !liveSchedule[idx].isStill) {
+        e.preventDefault();
+        const order = [1.0, 0.5, 0.65, 1.5];
+        const cur = Number(liveSchedule[idx].entry.speed_start ?? liveSchedule[idx].entry.speed ?? 1);
+        const curPos = order.findIndex((v) => Math.abs(v - cur) < 0.08);
+        const next = order[(curPos + 1) % order.length];
+        editPlan([{ op: "set_speed", index: idx, speed: next }], idx);
+        toast(`Cut #${idx + 1} speed: ${next}×`);
+        return;
+      }
+    }
+    if (kLower === "m" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) {
+        e.preventDefault();
+        editPlan([{ op: "toggle_spotlight", index: idx }], idx);
+        return;
+      }
+    }
+    if (kLower === "p" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) {
+        e.preventDefault();
+        editPlan([{ op: "pin_toggle", index: idx }], idx);
+        return;
+      }
+    }
+    if (kLower === "w" && liveSchedule.length) {
+      const idx = activeEditCutIndex();
+      if (idx >= 0) {
+        e.preventDefault();
+        editPlan([{ op: "swap", index: idx }], idx);
+        return;
+      }
+    }
+    if (kLower === "c" && els.liveLutEnabled) {
+      e.preventDefault();
+      els.liveLutEnabled.checked = !els.liveLutEnabled.checked;
+      els.liveLutEnabled.dispatchEvent(new Event("change"));
+      toast(`Live LUT: ${els.liveLutEnabled.checked ? "ON" : "OFF"}`);
+      return;
+    }
+    if (kLower === "b" && els.liveBeatSnap) {
+      e.preventDefault();
+      els.liveBeatSnap.checked = !els.liveBeatSnap.checked;
+      toast(`Beat Snap: ${els.liveBeatSnap.checked ? "ON" : "OFF"}`);
+      return;
+    }
+    if (e.shiftKey && (e.key === "ArrowRight" || e.key === "ArrowLeft") && liveSchedule.length) {
+      e.preventDefault();
+      const delta = e.key === "ArrowRight" ? 2.0 : -2.0;
+      seekLivePreview(snapTimeToBeat(liveClockT + delta), { keepPlaying: livePlaying });
       return;
     }
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {

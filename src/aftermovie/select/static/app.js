@@ -2349,6 +2349,24 @@
     }
   }
 
+  function scrollTileHorizontally(container, tile) {
+    if (!container || !tile) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = tile.getBoundingClientRect();
+    if (!cRect || cRect.width <= 0) return;
+    if (tRect.left < cRect.left + 8) {
+      container.scrollTo({
+        left: Math.max(0, container.scrollLeft + (tRect.left - cRect.left) - 16),
+        behavior: "smooth",
+      });
+    } else if (tRect.right > cRect.right - 8) {
+      container.scrollTo({
+        left: container.scrollLeft + (tRect.right - cRect.right) + 16,
+        behavior: "smooth",
+      });
+    }
+  }
+
   function findSlotIndexAtTime(t) {
     if (!liveSchedule.length) return -1;
     const clamped = Math.max(0, Math.min(liveTotalDur, t));
@@ -2664,8 +2682,8 @@
         for (const tile of els.planTimeline.children) {
           const isMatch = Number(tile.dataset.index) === idx;
           tile.classList.toggle("is-playing", isMatch);
-          if (isMatch && livePlaying && typeof tile.scrollIntoView === "function") {
-            tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+          if (isMatch && livePlaying) {
+            scrollTileHorizontally(els.planTimeline, tile);
           }
         }
       }
@@ -2928,7 +2946,6 @@
 
   function focusAndPlayLivePreview(cutIdx = null) {
     if (!els.livePreviewShell || !liveSchedule.length) return;
-    els.livePreviewShell.scrollIntoView({ behavior: "smooth", block: "nearest" });
     if (cutIdx != null) {
       jumpLivePreviewToCut(cutIdx, { autoPlay: true });
     } else {
@@ -3558,8 +3575,8 @@
     for (const tile of els.planTimeline.children) {
       const isMatch = Number(tile.dataset.index) === activeIdx;
       tile.classList.toggle("is-playing", isMatch);
-      if (isMatch && playing && typeof tile.scrollIntoView === "function") {
-        tile.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+      if (isMatch && playing) {
+        scrollTileHorizontally(els.planTimeline, tile);
       }
     }
   }

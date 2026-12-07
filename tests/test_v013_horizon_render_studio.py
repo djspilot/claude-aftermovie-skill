@@ -273,5 +273,12 @@ def test_v013_studio_ui_contracts():
         "liveMeterMusic",
         "liveMeterClip",
         "rust_render",
+        "scrollTileHorizontally",
     ):
         assert js_tok in js, f"missing {js_tok} in app.js"
+
+    # Regression guard: playback must NEVER call tile.scrollIntoView (which scrolls the page vertically).
+    assert "tile.scrollIntoView" not in js
+    css = (repo / "src/aftermovie/select/static/style.css").read_text(encoding="utf-8")
+    assert "height: 100dvh;" in css
+    assert "overflow: hidden;" in css

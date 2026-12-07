@@ -220,7 +220,7 @@ impl PlanStore {
                         let mut new_out = (cur_out + delta_s).clamp(0.4, 12.0);
                         let s0 = ent.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let max_dur = source_duration_for(ent, sources)
-                            .unwrap_or_else(|| s0 + new_out * spd + 1.0);
+                            .unwrap_or(s0 + new_out * spd + 1.0);
                         if s0 + new_out * spd > max_dur {
                             new_out = ((max_dur - s0) / spd).max(0.4);
                         }

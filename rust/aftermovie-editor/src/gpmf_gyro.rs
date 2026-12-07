@@ -271,12 +271,12 @@ fn parse_trak_boxes<R: Read + Seek>(
                     meta.timescale = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
                 }
             }
-        } else if &kind == b"stsd" && body_len >= 16 && body_len <= 4096 {
+        } else if &kind == b"stsd" && (16..=4096).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() && b.windows(4).any(|w| w == b"gpmd") {
                 meta.is_gpmd = true;
             }
-        } else if &kind == b"stsz" && body_len >= 12 && body_len <= 2 * 1024 * 1024 {
+        } else if &kind == b"stsz" && (12..=2 * 1024 * 1024).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() {
                 let uniform = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
@@ -293,7 +293,7 @@ fn parse_trak_boxes<R: Read + Seek>(
                         .collect();
                 }
             }
-        } else if &kind == b"stco" && body_len >= 8 && body_len <= 2 * 1024 * 1024 {
+        } else if &kind == b"stco" && (8..=2 * 1024 * 1024).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() {
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
@@ -305,7 +305,7 @@ fn parse_trak_boxes<R: Read + Seek>(
                     })
                     .collect();
             }
-        } else if &kind == b"co64" && body_len >= 8 && body_len <= 2 * 1024 * 1024 {
+        } else if &kind == b"co64" && (8..=2 * 1024 * 1024).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() {
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
@@ -320,7 +320,7 @@ fn parse_trak_boxes<R: Read + Seek>(
                     })
                     .collect();
             }
-        } else if &kind == b"stsc" && body_len >= 8 && body_len <= 2 * 1024 * 1024 {
+        } else if &kind == b"stsc" && (8..=2 * 1024 * 1024).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() {
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
@@ -334,7 +334,7 @@ fn parse_trak_boxes<R: Read + Seek>(
                     })
                     .collect();
             }
-        } else if &kind == b"stts" && body_len >= 8 && body_len <= 2 * 1024 * 1024 {
+        } else if &kind == b"stts" && (8..=2 * 1024 * 1024).contains(&body_len) {
             let mut b = vec![0u8; body_len];
             if r.read_exact(&mut b).is_ok() {
                 let count = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;

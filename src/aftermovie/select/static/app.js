@@ -107,6 +107,7 @@
     planMeta: $("#plan-meta"),
     planUndoBtn: $("#plan-undo-btn"),
     planRedoBtn: $("#plan-redo-btn"),
+    planSortTimeBtn: $("#plan-sort-time-btn"),
     planDedupeBtn: $("#plan-dedupe-btn"),
     planMultiAspectWrap: $("#plan-multi-aspect-wrap"),
     planMultiAspect: $("#plan-multi-aspect"),
@@ -973,6 +974,7 @@
     if (els.planRenderBtn) els.planRenderBtn.classList.add("hidden");
     if (els.planUndoBtn) els.planUndoBtn.classList.add("hidden");
     if (els.planRedoBtn) els.planRedoBtn.classList.add("hidden");
+    if (els.planSortTimeBtn) els.planSortTimeBtn.classList.add("hidden");
     if (els.planDedupeBtn) els.planDedupeBtn.classList.add("hidden");
     if (els.planMultiAspectWrap) els.planMultiAspectWrap.classList.add("hidden");
     if (els.planTitlesBar) els.planTitlesBar.classList.add("hidden");
@@ -1060,6 +1062,9 @@
     let dupCount = 0;
     for (const c of sourceCounts.values()) {
       if (c > 1) dupCount += (c - 1);
+    }
+    if (els.planSortTimeBtn) {
+      els.planSortTimeBtn.classList.remove("hidden");
     }
     if (els.planDedupeBtn) {
       els.planDedupeBtn.classList.remove("hidden");
@@ -4199,6 +4204,22 @@
   }
   if (els.planUndoBtn) els.planUndoBtn.addEventListener("click", undoPlan);
   if (els.planRedoBtn) els.planRedoBtn.addEventListener("click", redoPlan);
+  if (els.planSortTimeBtn) {
+    els.planSortTimeBtn.addEventListener("click", async () => {
+      if (!currentPlan) return;
+      els.planSortTimeBtn.disabled = true;
+      try {
+        await editPlan([{ op: "sort_chronological" }], 0);
+        const count = currentPlan ? extractPlanEntries(currentPlan).length : 0;
+        toast(
+          `Sorted ${count} cut${count === 1 ? "" : "s"} chronologically by capture time (⌘Z to undo)`,
+          "ok",
+        );
+      } finally {
+        els.planSortTimeBtn.disabled = false;
+      }
+    });
+  }
   if (els.planDedupeBtn) {
     els.planDedupeBtn.addEventListener("click", async () => {
       if (!currentPlan) return;

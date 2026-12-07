@@ -28,12 +28,13 @@ pub struct PlanStore {
     redo_stack: Vec<Value>,
 }
 
-/// Ops that depend on Python's rich analyzed catalog (`phash` twins, `fps`, ranked swap candidates).
+/// Ops that depend on Python's rich analyzed catalog (`phash` twins, `fps`, ranked swap candidates,
+/// fresh GoPro GPSU / Apple QuickTime / EXIF capture-time probing).
 pub fn needs_python_catalog(ops: &[Value]) -> bool {
     ops.iter().any(|op| {
         matches!(
             op.get("op").and_then(|v| v.as_str()),
-            Some("deduplicate" | "quik_smooth" | "swap")
+            Some("deduplicate" | "quik_smooth" | "swap" | "sort_chronological")
         )
     })
 }
@@ -460,6 +461,21 @@ impl PlanStore {
                     entries.retain(|e| {
                         e.get("source").and_then(|v| v.as_str()) != Some(src)
                             && e.get("origin_still").and_then(|v| v.as_str()) != Some(src)
+                    });
+                }
+                "sort_chronological" => {
+                    entries.sort_by(|a, b| {
+                        let ta = a
+                            .get("captured_at")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(f64::INFINITY);
+                        let tb = b
+                            .get("captured_at")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(f64::INFINITY);
+                        let sa = a.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let sb = b.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        ta.total_cmp(&tb).then_with(|| sa.total_cmp(&sb))
                     });
                 }
                 other => return Err(format!("unknown plan edit op: {other}")),

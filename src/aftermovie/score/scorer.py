@@ -1270,13 +1270,17 @@ def build_plan(catalog: dict[str, Any], song: dict[str, Any],
             source_cap = new_cap
 
     if chronological and picks:
-        def _captured(pick) -> tuple[float, str]:
-            # Secondary key = source path: clips without captured_at all
-            # collapse to inf, and without a tiebreak their relative order
-            # would be allocator-dependent (non-deterministic across runs).
+        def _captured(pick) -> tuple[float, str, float]:
+            # Secondary key = source path + start_s: clips without captured_at
+            # collapse to inf, and multiple moments from the same source always
+            # stay in ascending intra-clip time order rather than score order.
             src = by_source.get(pick.source, {}) or {}
             ts = src.get("captured_at")
-            return (float(ts) if ts is not None else float("inf"), pick.source)
+            return (
+                float(ts) if ts is not None else float("inf"),
+                pick.source,
+                float(pick.start_s),
+            )
 
         beats = [b for b, _ in picks]
         sorted_picks = sorted([p for _, p in picks], key=_captured)

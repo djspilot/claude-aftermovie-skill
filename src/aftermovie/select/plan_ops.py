@@ -411,6 +411,44 @@ def apply_plan_ops(
                 e for e in entries
                 if e.get("source") != src and e.get("origin_still") != src
             ]
+        elif kind == "sort_chronological":
+            from pathlib import Path
+            from aftermovie.analyze.capture_time import captured_at_for
+
+            _, by_path = catalog_lookup()
+            ts_cache: dict[str, float | None] = {}
+
+            def _entry_ts(ent: dict[str, Any]) -> float:
+                src_p = str(ent.get("origin_still") or ent.get("source") or "")
+                if src_p and src_p not in ts_cache:
+                    p = Path(src_p)
+                    ts_cache[src_p] = captured_at_for(p) if p.is_file() else None
+                fresh = ts_cache.get(src_p)
+                if fresh is not None:
+                    ent["captured_at"] = fresh
+                    return float(fresh)
+                c_info = by_path.get(str(ent.get("source") or "")) or by_path.get(src_p) or {}
+                raw = ent.get("captured_at")
+                if raw is None:
+                    raw = c_info.get("captured_at")
+                try:
+                    if raw is not None:
+                        val = float(raw)
+                        ent["captured_at"] = val
+                        return val
+                except (TypeError, ValueError):
+                    pass
+                return float("inf")
+
+            indexed = list(enumerate(entries))
+            indexed.sort(
+                key=lambda pair: (
+                    _entry_ts(pair[1]),
+                    float(pair[1].get("start_s") or 0.0),
+                    pair[0],
+                )
+            )
+            entries = [e for _, e in indexed]
         else:
             raise ValueError(f"unknown plan edit op: {kind}")
 

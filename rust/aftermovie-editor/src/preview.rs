@@ -39,6 +39,7 @@ pub fn normalize_stabilize(raw: Option<&str>) -> String {
     match raw.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
         "gentle" | "low" | "soft" | "light" => "gentle".to_string(),
         "locked" | "tripod" | "max" | "heavy" | "ultra" => "locked".to_string(),
+        "horizon" | "horizon_lock" | "horizon-lock" | "level" | "360" => "horizon".to_string(),
         "quik" | "hypersmooth" | "smooth" | "strong" | "medium" | "on" | "1" | "true" | "yes" => {
             "quik".to_string()
         }

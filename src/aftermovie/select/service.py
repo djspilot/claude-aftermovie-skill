@@ -1249,6 +1249,16 @@ class SelectionService:
         if isinstance(body.get("output"), str) and body["output"]:
             output = Path(body["output"]).expanduser().resolve()
         preview = bool(body.get("preview", False))
+        # Honor one-click export preset overrides (e.g. YouTube 4K, WhatsApp Compact, Reel 9:16).
+        plan_to_render = dict(plan)
+        if isinstance(body.get("resolution"), str) and body["resolution"]:
+            plan_to_render["resolution"] = body["resolution"]
+        if isinstance(body.get("target_bitrate"), str) and body["target_bitrate"]:
+            plan_to_render["target_bitrate"] = body["target_bitrate"]
+        if isinstance(body.get("aspect"), str) and body["aspect"]:
+            plan_to_render["aspect"] = body["aspect"]
+        if body.get("rust_render") is True:
+            plan_to_render["rust_render"] = True
         aspects: list[str] | None = None
         if isinstance(body.get("aspects"), list):
             aspects = [str(a).strip() for a in body["aspects"] if str(a).strip()]
@@ -1260,7 +1270,7 @@ class SelectionService:
             self._jobs[job.job_id] = job
         worker = threading.Thread(
             target=_run_render_plan_job,
-            args=(job, self.clips_root, plan, output, preview, aspects),
+            args=(job, self.clips_root, plan_to_render, output, preview, aspects),
             name=f"render-plan-{job.job_id[:8]}",
             daemon=True,
         )

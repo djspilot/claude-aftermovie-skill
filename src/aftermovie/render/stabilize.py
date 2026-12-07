@@ -64,11 +64,19 @@ STABILIZE_PRESETS: dict[str, StabilizePreset] = {
         vidstab_smoothing=38,
         vidstab_zoom=8,
     ),
+    "horizon": StabilizePreset(
+        name="horizon",
+        sigma_s=1.0,
+        max_crop_frac=0.18,
+        rot_strength=1.0,
+        vidstab_smoothing=32,
+        vidstab_zoom=10,
+    ),
 }
 
 
 def normalize_stabilize_mode(raw: object) -> str:
-    """Normalize bool/string stabilization settings to 'off'|'gentle'|'quik'|'locked'."""
+    """Normalize bool/string stabilization settings to 'off'|'gentle'|'quik'|'locked'|'horizon'."""
     if raw is None or raw is False:
         return "off"
     if raw is True:
@@ -80,6 +88,8 @@ def normalize_stabilize_mode(raw: object) -> str:
         return "gentle"
     if s in ("locked", "tripod", "max", "heavy", "ultra"):
         return "locked"
+    if s in ("horizon", "horizon_lock", "horizon-lock", "level", "360"):
+        return "horizon"
     if s in ("quik", "hypersmooth", "smooth", "strong", "medium", "on", "1", "true", "yes"):
         return "quik"
     return "off"

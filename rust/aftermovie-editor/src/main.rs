@@ -18,6 +18,7 @@ mod media;
 mod mp4_probe;
 mod plan_engine;
 mod preview;
+mod render_worker;
 mod stabilize;
 mod thumbs;
 mod waveform;
@@ -68,6 +69,33 @@ enum Cmd {
         fps: u32,
         #[arg(long, default_value = "14M")]
         bitrate: String,
+    },
+    /// Pure-Rust parallel multi-core final render orchestrator: renders all cuts in
+    /// parallel (with native GPMF CORI/GYRO/optical HyperSmooth + optional 3D LUT),
+    /// assembles transitions, and muxes soundtrack with spotlight audio ducking.
+    RenderPlan {
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value = "12M")]
+        bitrate: String,
+        #[arg(long)]
+        lut: Option<PathBuf>,
+        #[arg(long)]
+        song: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.0)]
+        song_start: f64,
+        #[arg(long, default_value = "ducked")]
+        audio_mix: String,
+        #[arg(long)]
+        workers: Option<usize>,
     },
 }
 
@@ -259,7 +287,9 @@ async fn handle_engine(State(st): State<Arc<AppState>>) -> Json<Value> {
         "workers": st.workers,
         "realtime_preview": true,
         "gpmf_gyro": true,
+        "horizon_lock": true,
         "rust_plan_engine": true,
+        "rust_render_worker": true,
         "live_lut": true,
         "filmstrip": true,
         "waveform": true,
@@ -1236,43 +1266,83 @@ fn build_router(state: Arc<AppState>) -> Router {
 async fn main() {
     let args = Args::parse();
 
-    // Direct CLI subcommand mode: `aftermovie-editor stabilize --src ... --out ...`
-    if let Some(Cmd::Stabilize {
-        src,
-        out,
-        start,
-        duration,
-        mode,
-        width,
-        height,
-        fps,
-        bitrate,
-    }) = args.cmd
-    {
-        let dur_s = duration
-            .filter(|d| *d > 0.05)
-            .or_else(|| mp4_probe::quick_probe_mp4(&src).duration_s)
-            .unwrap_or(30.0);
-        let use_vt = cfg!(target_os = "macos");
-        let ok = stabilize::stabilize_segment_with_opts(
-            &src,
-            &out,
-            start.max(0.0),
-            dur_s.max(0.1),
-            &mode,
-            width.max(16),
-            height.max(16),
-            fps.clamp(12, 120),
-            &bitrate,
-            use_vt,
-        )
-        .await;
-        if ok {
-            std::process::exit(0);
-        } else {
-            eprintln!("aftermovie-editor stabilize failed for {}", src.display());
-            std::process::exit(1);
+    // Direct CLI subcommand modes: `stabilize` and `render-plan`.
+    match args.cmd {
+        Some(Cmd::Stabilize {
+            src,
+            out,
+            start,
+            duration,
+            mode,
+            width,
+            height,
+            fps,
+            bitrate,
+        }) => {
+            let dur_s = duration
+                .filter(|d| *d > 0.05)
+                .or_else(|| mp4_probe::quick_probe_mp4(&src).duration_s)
+                .unwrap_or(30.0);
+            let use_vt = cfg!(target_os = "macos");
+            let ok = stabilize::stabilize_segment_with_opts(
+                &src,
+                &out,
+                start.max(0.0),
+                dur_s.max(0.1),
+                &mode,
+                width.max(16),
+                height.max(16),
+                fps.clamp(12, 120),
+                &bitrate,
+                use_vt,
+            )
+            .await;
+            if ok {
+                std::process::exit(0);
+            } else {
+                eprintln!("aftermovie-editor stabilize failed for {}", src.display());
+                std::process::exit(1);
+            }
         }
+        Some(Cmd::RenderPlan {
+            plan,
+            out,
+            width,
+            height,
+            fps,
+            bitrate,
+            lut,
+            song,
+            song_start,
+            audio_mix,
+            workers,
+        }) => {
+            let default_w = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 6))
+                .unwrap_or(2);
+            let opts = render_worker::RenderPlanOpts {
+                plan_path: plan,
+                output_path: out,
+                width: width.max(64),
+                height: height.max(64),
+                fps: fps.clamp(12, 120),
+                bitrate,
+                lut_path: lut,
+                song_path: song,
+                song_start_s: song_start.max(0.0),
+                audio_mix,
+                workers: workers.unwrap_or(default_w),
+                use_videotoolbox: cfg!(target_os = "macos"),
+            };
+            match render_worker::run_render_plan(opts).await {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("aftermovie-editor render-plan failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => {}
     }
 
     let clips_arg = args.clips.unwrap_or_else(|| {

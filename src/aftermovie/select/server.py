@@ -250,10 +250,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "engine": "python",
-                        "version": "0.12.0",
+                        "version": "0.13.0",
                         "live_lut": True,
                         "waveform": True,
                         "filmstrip": True,
+                        "horizon_lock": True,
                     }
                 )
                 return

@@ -667,6 +667,89 @@ def _compensated_render_entry(entry: dict, *, transitions_active: bool,
     return render_entry, planned_duration, render_duration
 
 
+def render_plan_rust_fastpath(
+    plan_path: Path,
+    plan: dict,
+    output: Path,
+    *,
+    lut: Path | None,
+    target_res: str,
+    target_fps: int,
+    aspect: str,
+    audio_mix: str,
+    max_workers: int,
+    bitrate: str | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> bool:
+    """Delegate parallel cut rendering, transition assembly & muxing to native Rust
+    `aftermovie-editor render-plan`, streaming `PROGRESS {...}` lines into `progress_cb`.
+    Returns True on success, False to let caller fall back cleanly to Python ffmpeg.
+    """
+    from aftermovie.select.server import find_rust_editor_binary
+
+    rust_bin = find_rust_editor_binary()
+    if rust_bin is None:
+        return False
+
+    w, h = _aspect_dims(aspect, target_res)
+    is_preview = bool(plan.get("preview", False))
+    eff_bitrate = bitrate or ("4M" if is_preview else ("24M" if max(w, h) >= 3840 else "12M"))
+
+    cmd = [
+        str(rust_bin),
+        "render-plan",
+        "--plan", str(plan_path),
+        "--out", str(output),
+        "--width", str(w),
+        "--height", str(h),
+        "--fps", str(int(target_fps)),
+        "--bitrate", str(eff_bitrate),
+        "--audio-mix", str(audio_mix),
+        "--workers", str(max(1, min(8, int(max_workers)))),
+    ]
+    if lut is not None and lut.is_file():
+        cmd.extend(["--lut", str(lut)])
+    song = plan.get("song")
+    if isinstance(song, str) and song and Path(song).is_file():
+        cmd.extend(["--song", song, "--song-start", f"{float(plan.get('song_start_s') or 0.0):.3f}"])
+
+    log(f"Rust parallel render-plan fast-path: {w}x{h}@{target_fps}fps bitrate={eff_bitrate} workers={max_workers}")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line.startswith("PROGRESS ") and progress_cb is not None:
+                try:
+                    ev = json.loads(line[9:])
+                    progress_cb(
+                        ProgressEvent(
+                            stage=str(ev.get("stage") or "prerender"),
+                            stage_index=int(ev.get("index") or 1),
+                            stage_total=int(ev.get("total") or 1),
+                            fraction_in_stage=float(ev.get("fraction") or 0.0),
+                            current_pid=proc.pid,
+                        )
+                    )
+                except (ValueError, TypeError):
+                    pass
+        _, stderr_txt = proc.communicate(timeout=30)
+        if proc.returncode == 0 and output.is_file() and output.stat().st_size > 1024:
+            return True
+        if stderr_txt:
+            log(f"Rust render-plan fallback ({proc.returncode}): {stderr_txt.strip()[:240]}")
+        return False
+    except Exception as exc:
+        log(f"Rust render-plan fallback: {exc}")
+        return False
+
+
 def cmd_render(args: argparse.Namespace, *,
                progress_cb: ProgressCallback | None = None) -> None:
     plan = json.loads(Path(args.plan).expanduser().read_text())
@@ -729,6 +812,31 @@ def cmd_render(args: argparse.Namespace, *,
         f" workers={max_workers}"
         f"{' lut=' + lut.name if lut else ''}"
         f"{' cache=on' if cache else ' cache=off'}")
+
+    use_rust_render = (
+        os.environ.get("AFTERMOVIE_RUST_RENDER", "0") == "1"
+        or bool(plan.get("rust_render", False))
+    )
+    if (
+        use_rust_render
+        and not has_active_titles
+        and not telemetry_hud
+        and not has_jcuts
+        and render_plan_rust_fastpath(
+            Path(args.plan).expanduser().resolve(),
+            plan,
+            output,
+            lut=lut,
+            target_res=target_res,
+            target_fps=int(target_fps),
+            aspect=aspect,
+            audio_mix=audio_mix,
+            max_workers=max_workers,
+            bitrate=plan.get("target_bitrate"),
+            progress_cb=progress_cb,
+        )
+    ):
+        return
 
     n_entries = len(entries)
 

@@ -314,13 +314,14 @@
                         title="One-click GoPro Quik smoothness: 2-pass HyperSmooth stabilization on all clips, silky crossfades, and 0.65× slow-mo on wild 50fps shots (undoable with ⌘Z)">
                   🎬 GoPro Quik Smooth
                 </button>
-                <label class="ctrl live-stab-ctrl" title="2-pass HyperSmooth stabilization strength for live preview & final render">
+                <label class="ctrl live-stab-ctrl" title="2-pass HyperSmooth & GoPro CORI 360° Horizon Lock stabilization">
                   <span>Stabilize</span>
                   <select id="live-stab-mode" class="qe-select" aria-label="Stabilization strength">
                     <option value="off">Off</option>
                     <option value="gentle">Gentle</option>
                     <option value="quik">GoPro Quik</option>
                     <option value="locked">Locked</option>
+                    <option value="horizon">Horizon 360°</option>
                   </select>
                 </label>
               </div>
@@ -346,6 +347,26 @@
                 <input id="live-lut-enabled" type="checkbox" checked>
                 <span>🎨 Live LUT</span>
               </label>
+              <label class="check live-opt" title="Snap scrubber seeks and Split points to the nearest detected musical beat">
+                <input id="live-beat-snap" type="checkbox" checked>
+                <span>🧲 Beat Snap</span>
+              </label>
+              <div id="live-audio-meters" class="live-audio-meters" title="Live audio ducking levels (Music vs. Clip Spotlight)">
+                <span class="meter-lbl">🎵</span>
+                <div class="meter-track"><div id="live-meter-music" class="meter-fill music"></div></div>
+                <span class="meter-lbl">🎙</span>
+                <div class="meter-track"><div id="live-meter-clip" class="meter-fill clip"></div></div>
+              </div>
+            </div>
+
+            <div id="export-presets-bar" class="export-presets-bar" role="group" aria-label="One-click export presets">
+              <span class="presets-label">Export Preset:</span>
+              <button type="button" class="btn ghost preset-chip" data-preset="reel"
+                      title="9:16 vertical, 30s from drop hook, fast pace, whip transitions">📱 Reel 9:16 (30s)</button>
+              <button type="button" class="btn ghost preset-chip" data-preset="youtube4k"
+                      title="16:9 4K Ultra HD, full song, soft transitions, theme polish">🎬 YouTube 4K 16:9</button>
+              <button type="button" class="btn ghost preset-chip" data-preset="whatsapp"
+                      title="16:9 compact 720p (2.5 Mbps), 45s max — easy sharing">💬 WhatsApp Compact</button>
             </div>
           </div>
 
@@ -378,9 +399,12 @@
                 <button id="qe-slip-fwd-lg" class="btn ghost qe-btn" type="button" title="Slip 1.0s later">+1s »</button>
               </div>
               <div id="qe-filmstrip-wrap" class="qe-filmstrip-wrap hidden"
-                   title="Click anywhere on the 8-frame filmstrip to jump this cut to that moment">
+                   title="Drag the left/right handles to trim In/Out points, or click/drag the middle to slip the clip window">
                 <img id="qe-filmstrip" class="qe-filmstrip" alt="Clip 8-frame filmstrip">
-                <div id="qe-filmstrip-window" class="qe-filmstrip-window"></div>
+                <div id="qe-filmstrip-window" class="qe-filmstrip-window">
+                  <div id="qe-filmstrip-handle-l" class="qe-filmstrip-handle left" role="slider" aria-label="Trim start handle"></div>
+                  <div id="qe-filmstrip-handle-r" class="qe-filmstrip-handle right" role="slider" aria-label="Trim end handle"></div>
+                </div>
               </div>
             </div>
 
@@ -413,14 +437,15 @@
             <!-- Stabilization Segmented Control -->
             <div class="editor-section">
               <div class="editor-section-head">
-                <span>Stabilization (Rust HyperSmooth)</span>
+                <span>Stabilization (Rust HyperSmooth &amp; CORI)</span>
                 <button id="qe-stabilize" class="link-mini hidden" type="button">🎥 Stab</button>
               </div>
-              <div id="qe-stab-seg" class="seg-control" role="group" aria-label="Clip stabilization">
+              <div id="qe-stab-seg" class="seg-control seg-5" role="group" aria-label="Clip stabilization">
                 <button type="button" class="seg-btn" data-stab="off">Off</button>
                 <button type="button" class="seg-btn" data-stab="gentle">Gentle</button>
                 <button type="button" class="seg-btn" data-stab="quik">Quik</button>
                 <button type="button" class="seg-btn" data-stab="locked">Locked</button>
+                <button type="button" class="seg-btn" data-stab="horizon" title="GoPro Hero 9+ CORI 360° Horizon Lock">Horizon</button>
               </div>
             </div>
 

@@ -523,7 +523,8 @@ fn normalize_stab_mode(raw: Option<&str>) -> &'static str {
     match raw.unwrap_or("quik").to_ascii_lowercase().as_str() {
         "off" | "none" | "false" | "0" => "off",
         "gentle" | "low" | "light" => "gentle",
-        "locked" | "max" | "strong" | "horizon" => "locked",
+        "locked" | "max" | "strong" => "locked",
+        "horizon" | "horizon_lock" | "horizon-lock" | "level" | "360" => "horizon",
         _ => "quik",
     }
 }

@@ -50,6 +50,12 @@ pub fn preset_for(mode: &str) -> Option<StabPreset> {
             rot_strength: 0.98,
             max_rot_rad: 10.5_f64.to_radians(),
         }),
+        "horizon" => Some(StabPreset {
+            sigma_s: 1.0,
+            max_crop_frac: 0.18,
+            rot_strength: 1.0,
+            max_rot_rad: std::f64::consts::PI,
+        }),
         _ => None,
     }
 }

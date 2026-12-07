@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             asset: aftermovie-editor-macos-arm64
           - os: ubuntu-latest
             asset: aftermovie-editor-linux-x86_64
@@ -61,7 +61,7 @@ jobs:
     name: Attach binaries to GitHub Release
     needs: build-rust
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '')
     steps:
       - name: Download built binaries
         uses: actions/download-artifact@v4
@@ -74,11 +74,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          ls -lh release-assets/
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release binaries were produced."
+            exit 1
+          fi
+          ls -lh "${files[@]}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            gh release upload "$TAG" "${files[@]}" --clobber --repo "${{ github.repository }}"
           else
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" "${files[@]}" \
               --repo "${{ github.repository }}" \
               --title "$TAG" \
               --generate-notes

@@ -142,6 +142,10 @@
     liveAutoPreview: $("#live-auto-preview"),
     liveProxyMode: $("#live-proxy-mode"),
     liveLutEnabled: $("#live-lut-enabled"),
+    liveBeatSnap: $("#live-beat-snap"),
+    liveMeterMusic: $("#live-meter-music"),
+    liveMeterClip: $("#live-meter-clip"),
+    exportPresetsBar: $("#export-presets-bar"),
     liveScrubber: $("#live-scrubber"),
     liveScrubberSegments: $("#live-scrubber-segments"),
     liveScrubberWaveform: $("#live-scrubber-waveform"),
@@ -157,6 +161,8 @@
     qeFilmstripWrap: $("#qe-filmstrip-wrap"),
     qeFilmstrip: $("#qe-filmstrip"),
     qeFilmstripWindow: $("#qe-filmstrip-window"),
+    qeFilmstripHandleL: $("#qe-filmstrip-handle-l"),
+    qeFilmstripHandleR: $("#qe-filmstrip-handle-r"),
     qeTrimShortLg: $("#qe-trim-short-lg"),
     qeTrimShort: $("#qe-trim-short"),
     qeTrimLong: $("#qe-trim-long"),
@@ -568,6 +574,8 @@
     await launchRenderJob("/api/render", body, isPreview, renderSummary(body));
   }
 
+  let activeExportPreset = null;
+
   async function renderCurrentPlan(isPreview = false) {
     if (!currentPlan) {
       toast("Generate a plan first.", "error");
@@ -576,6 +584,12 @@
     const multiAspect = !isPreview && Boolean(els.planMultiAspect && els.planMultiAspect.checked);
     const payload = { preview: !!isPreview };
     if (multiAspect) payload.multi_aspect = true;
+    if (!isPreview && activeExportPreset) {
+      if (activeExportPreset.resolution) payload.resolution = activeExportPreset.resolution;
+      if (activeExportPreset.target_bitrate) payload.target_bitrate = activeExportPreset.target_bitrate;
+      if (activeExportPreset.aspect) payload.aspect = activeExportPreset.aspect;
+      if (activeExportPreset.rust_render) payload.rust_render = true;
+    }
     const label = `POST /api/render-plan  ${isPreview ? "preview=true" : "final"}${multiAspect ? "  aspects=16:9+9:16" : ""}  entries=${extractPlanEntries(currentPlan).length}`;
     await launchRenderJob("/api/render-plan", payload, isPreview, label);
   }
@@ -1868,24 +1882,88 @@
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
-    if (!liveWaveformData || !Array.isArray(liveWaveformData.peaks) || !liveWaveformData.peaks.length) return;
-    const peaks = liveWaveformData.peaks;
-    const songDur = Number(liveWaveformData.duration_s) || liveTotalDur || 1;
-    const startFrac = Math.max(0, Math.min(0.95, liveSongStartOffset / songDur));
-    const endFrac = liveTotalDur > 0
-      ? Math.max(startFrac + 0.02, Math.min(1, (liveSongStartOffset + liveTotalDur) / songDur))
-      : 1;
-    const loIdx = Math.floor(startFrac * peaks.length);
-    const hiIdx = Math.max(loIdx + 1, Math.min(peaks.length, Math.ceil(endFrac * peaks.length)));
-    const slice = peaks.slice(loIdx, hiIdx);
-    const barW = w / Math.max(1, slice.length);
-    const midY = h * 0.5;
-    ctx.fillStyle = "rgba(15, 23, 42, 0.34)";
-    for (let i = 0; i < slice.length; i += 1) {
-      const amp = Math.max(0.06, Math.min(1, Number(slice[i]) || 0));
-      const bh = amp * (h * 0.78);
-      ctx.fillRect(i * barW, midY - bh * 0.5, Math.max(1, barW - 0.6), bh);
+
+    // 1. Song waveform peak bars
+    if (liveWaveformData && Array.isArray(liveWaveformData.peaks) && liveWaveformData.peaks.length) {
+      const peaks = liveWaveformData.peaks;
+      const songDur = Number(liveWaveformData.duration_s) || liveTotalDur || 1;
+      const startFrac = Math.max(0, Math.min(0.95, liveSongStartOffset / songDur));
+      const endFrac = liveTotalDur > 0
+        ? Math.max(startFrac + 0.02, Math.min(1, (liveSongStartOffset + liveTotalDur) / songDur))
+        : 1;
+      const loIdx = Math.floor(startFrac * peaks.length);
+      const hiIdx = Math.max(loIdx + 1, Math.min(peaks.length, Math.ceil(endFrac * peaks.length)));
+      const slice = peaks.slice(loIdx, hiIdx);
+      const barW = w / Math.max(1, slice.length);
+      const midY = h * 0.5;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.34)";
+      for (let i = 0; i < slice.length; i += 1) {
+        const amp = Math.max(0.06, Math.min(1, Number(slice[i]) || 0));
+        const bh = amp * (h * 0.78);
+        ctx.fillRect(i * barW, midY - bh * 0.5, Math.max(1, barW - 0.6), bh);
+      }
     }
+
+    // 2. Beat & Downbeat markers from librosa song analysis
+    if (liveTotalDur > 0 && lastSongInfo && Array.isArray(lastSongInfo.beats)) {
+      const downbeatSet = new Set(
+        (Array.isArray(lastSongInfo.downbeats) ? lastSongInfo.downbeats : []).map((d) => Math.round(Number(d) * 20)),
+      );
+      for (const rawB of lastSongInfo.beats) {
+        const t = Number(rawB) - liveSongStartOffset;
+        if (t < 0 || t > liveTotalDur) continue;
+        const x = (t / liveTotalDur) * w;
+        const isDown = downbeatSet.has(Math.round(Number(rawB) * 20));
+        ctx.fillStyle = isDown ? "rgba(0, 113, 227, 0.75)" : "rgba(15, 23, 42, 0.25)";
+        ctx.fillRect(x, isDown ? 0 : h * 0.65, isDown ? 1.8 : 1.0, isDown ? h : h * 0.35);
+      }
+    }
+
+    // 3. Live Audio Ducking Envelope (music gain line + spotlight clip-audio bands)
+    if (liveTotalDur > 0 && liveSchedule.length) {
+      const mode = (els.audioMix && els.audioMix.value) || (currentPlan && currentPlan.audio_mix) || "ducked";
+      if (mode !== "music_only") {
+        ctx.beginPath();
+        ctx.lineWidth = Math.max(1.5, (window.devicePixelRatio || 1) * 1.3);
+        ctx.strokeStyle = "rgba(16, 185, 129, 0.92)";
+        for (let i = 0; i < liveSchedule.length; i += 1) {
+          const s = liveSchedule[i];
+          const x0 = (s.tStart / liveTotalDur) * w;
+          const x1 = (s.tEnd / liveTotalDur) * w;
+          const gain = mode === "clip_only" ? 0.08 : (s.isSpotlight ? 0.30 : 0.90);
+          const y = h - gain * (h * 0.78) - h * 0.10;
+          if (i === 0) ctx.moveTo(x0, y);
+          else ctx.lineTo(x0, y);
+          ctx.lineTo(x1, y);
+          if (s.isSpotlight) {
+            ctx.save();
+            ctx.fillStyle = "rgba(16, 185, 129, 0.22)";
+            ctx.fillRect(x0, h * 0.55, Math.max(2, x1 - x0), h * 0.45);
+            ctx.restore();
+          }
+        }
+        ctx.stroke();
+      }
+    }
+  }
+
+  function snapTimeToBeat(timelineT, toleranceS = 0.20) {
+    if (!els.liveBeatSnap || !els.liveBeatSnap.checked) return timelineT;
+    if (!lastSongInfo || !Array.isArray(lastSongInfo.beats) || !lastSongInfo.beats.length) {
+      return timelineT;
+    }
+    let best = timelineT;
+    let bestDist = toleranceS;
+    for (const rawB of lastSongInfo.beats) {
+      const bt = Number(rawB) - liveSongStartOffset;
+      if (bt < 0 || bt > liveTotalDur) continue;
+      const d = Math.abs(bt - timelineT);
+      if (d < bestDist) {
+        bestDist = d;
+        best = bt;
+      }
+    }
+    return best;
   }
 
   function updateLiveStageAppearance() {
@@ -1907,7 +1985,7 @@
       ? entry.stabilize_mode
       : (entry.stabilize ? "quik" : (plan && plan.stabilize_mode ? plan.stabilize_mode : "off"));
     const s = String(raw || "off").toLowerCase();
-    if (s === "gentle" || s === "quik" || s === "locked") return s;
+    if (s === "gentle" || s === "quik" || s === "locked" || s === "horizon") return s;
     if (raw === true || s === "true" || s === "on") return "quik";
     return "off";
   }
@@ -2466,6 +2544,13 @@
       act.el.muted = clipMuted || !livePlaying;
       try { act.el.volume = clipVol; } catch {}
     }
+    if (els.liveMeterMusic) {
+      els.liveMeterMusic.style.width = `${Math.round(Math.max(0, Math.min(1, songVol)) * 100)}%`;
+    }
+    if (els.liveMeterClip) {
+      const effClip = (clipMuted || (slot && slot.isStill)) ? 0 : clipVol;
+      els.liveMeterClip.style.width = `${Math.round(Math.max(0, Math.min(1, effClip)) * 100)}%`;
+    }
   }
 
   function renderLiveTitleOverlay(t) {
@@ -2894,7 +2979,7 @@
         || (liveSchedule.length && liveSchedule.every((s) => s.isStill || s.stabilizeMode !== "off")
           ? (liveSchedule.find((s) => !s.isStill)?.stabilizeMode || "off")
           : "off");
-      els.liveStabMode.value = ["off", "gentle", "quik", "locked"].includes(planStab) ? planStab : "off";
+      els.liveStabMode.value = ["off", "gentle", "quik", "locked", "horizon"].includes(planStab) ? planStab : "off";
     }
     const anyStabInPlan = liveSchedule.some((s) => s.stabilizeMode && s.stabilizeMode !== "off");
     updateLiveEnginePill(anyStabInPlan ? "HyperSmooth" : "");
@@ -2942,7 +3027,8 @@
     const rect = els.liveScrubber.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    seekLivePreview(frac * liveTotalDur, { keepPlaying: livePlaying });
+    const snapped = snapTimeToBeat(frac * liveTotalDur);
+    seekLivePreview(snapped, { keepPlaying: livePlaying });
   }
 
   // -------- Preferences (favorite / ban) --------
@@ -3314,6 +3400,7 @@
       lastSongInfo = info;
       els.songMeta.textContent = formatSongMeta(info);
       renderSparkline(info);
+      drawLiveWaveform();
     } catch (err) {
       if (seq !== songInfoReqSeq) return;
       console.warn("Failed to load song info:", err);
@@ -3841,7 +3928,8 @@
       toast("Cut is too short to split (< 0.75s)");
       return;
     }
-    const localT = liveClockT - slot.tStart;
+    const snappedGlobal = snapTimeToBeat(liveClockT);
+    const localT = snappedGlobal - slot.tStart;
     const atOffset = (localT >= 0.35 && localT <= slot.dur - 0.35)
       ? Number(localT.toFixed(3))
       : Number((slot.dur * 0.5).toFixed(3));
@@ -3851,22 +3939,168 @@
     els.qeSplit.addEventListener("click", splitActiveCut);
   }
   if (els.qeFilmstripWrap) {
-    els.qeFilmstripWrap.addEventListener("click", (e) => {
-      const idx = activeEditCutIndex();
-      if (idx < 0 || !liveSchedule[idx] || liveSchedule[idx].isStill) return;
+    let stripDrag = null;
+    const getStripMeta = (idx) => {
       const slot = liveSchedule[idx];
-      const rect = els.qeFilmstripWrap.getBoundingClientRect();
-      if (!rect || rect.width <= 0) return;
-      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      if (!slot || slot.isStill) return null;
       const srcRow = sources.find((s) => s.path === slot.sourcePath);
       const srcDur = Math.max(slot.endS, Number(srcRow && srcRow.duration_s) || Math.max(slot.endS + 1, 8));
-      const span = Math.max(0.25, slot.endS - slot.startS);
-      const targetStart = Math.max(0, Math.min(srcDur - span, frac * srcDur - span * 0.5));
-      const delta = Number((targetStart - slot.startS).toFixed(3));
-      if (Math.abs(delta) >= 0.05) {
-        editPlan([{ op: "slip", index: idx, delta_s: delta }], idx);
+      return { slot, srcDur };
+    };
+    const updateStripVisual = (s0, s1, srcDur) => {
+      if (!els.qeFilmstripWindow) return;
+      const lp = Math.max(0, Math.min(95, (s0 / srcDur) * 100));
+      const wp = Math.max(5, Math.min(100 - lp, ((s1 - s0) / srcDur) * 100));
+      els.qeFilmstripWindow.style.left = `${lp.toFixed(2)}%`;
+      els.qeFilmstripWindow.style.width = `${wp.toFixed(2)}%`;
+      if (els.liveEditWindow) {
+        els.liveEditWindow.textContent = `${s0.toFixed(1)}s – ${s1.toFixed(1)}s · ${(s1 - s0).toFixed(2)}s src`;
+      }
+    };
+    els.qeFilmstripWrap.addEventListener("pointerdown", (e) => {
+      const idx = activeEditCutIndex();
+      const meta = idx >= 0 ? getStripMeta(idx) : null;
+      if (!meta) return;
+      const rect = els.qeFilmstripWrap.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      let mode = "click";
+      if (e.target === els.qeFilmstripHandleL) mode = "left";
+      else if (e.target === els.qeFilmstripHandleR) mode = "right";
+      else if (e.target === els.qeFilmstripWindow) mode = "slip";
+      e.preventDefault();
+      if (typeof els.qeFilmstripWrap.setPointerCapture === "function") {
+        try { els.qeFilmstripWrap.setPointerCapture(e.pointerId); } catch {}
+      }
+      if (els.qeFilmstripWindow) els.qeFilmstripWindow.classList.add("is-dragging");
+      stripDrag = {
+        idx,
+        mode,
+        rect,
+        startClientX: e.clientX,
+        origStart: meta.slot.startS,
+        origEnd: meta.slot.endS,
+        curStart: meta.slot.startS,
+        curEnd: meta.slot.endS,
+        srcDur: meta.srcDur,
+        moved: false,
+      };
+    });
+    els.qeFilmstripWrap.addEventListener("pointermove", (e) => {
+      if (!stripDrag) return;
+      const dxPx = e.clientX - stripDrag.startClientX;
+      if (Math.abs(dxPx) > 3) stripDrag.moved = true;
+      const dt = (dxPx / stripDrag.rect.width) * stripDrag.srcDur;
+      if (stripDrag.mode === "left") {
+        stripDrag.curStart = Math.max(0, Math.min(stripDrag.origEnd - 0.4, stripDrag.origStart + dt));
+        updateStripVisual(stripDrag.curStart, stripDrag.curEnd, stripDrag.srcDur);
+      } else if (stripDrag.mode === "right") {
+        stripDrag.curEnd = Math.max(stripDrag.origStart + 0.4, Math.min(stripDrag.srcDur, stripDrag.origEnd + dt));
+        updateStripVisual(stripDrag.curStart, stripDrag.curEnd, stripDrag.srcDur);
+      } else if (stripDrag.mode === "slip") {
+        const span = Math.max(0.4, stripDrag.origEnd - stripDrag.origStart);
+        const ns = Math.max(0, Math.min(stripDrag.srcDur - span, stripDrag.origStart + dt));
+        stripDrag.curStart = ns;
+        stripDrag.curEnd = ns + span;
+        updateStripVisual(stripDrag.curStart, stripDrag.curEnd, stripDrag.srcDur);
       }
     });
+    const finishStripDrag = (e) => {
+      if (!stripDrag) return;
+      const d = stripDrag;
+      stripDrag = null;
+      if (els.qeFilmstripWindow) els.qeFilmstripWindow.classList.remove("is-dragging");
+      if (d.mode === "left" || d.mode === "right") {
+        if (Math.abs(d.curStart - d.origStart) >= 0.05 || Math.abs(d.curEnd - d.origEnd) >= 0.05) {
+          editPlan([{
+            op: "trim",
+            index: d.idx,
+            start_s: Number(d.curStart.toFixed(3)),
+            end_s: Number(d.curEnd.toFixed(3)),
+          }], d.idx);
+        }
+      } else if (d.mode === "slip" && d.moved) {
+        const delta = Number((d.curStart - d.origStart).toFixed(3));
+        if (Math.abs(delta) >= 0.05) {
+          editPlan([{ op: "slip", index: d.idx, delta_s: delta }], d.idx);
+        }
+      } else {
+        // Simple click on filmstrip jumps the window center to clicked position.
+        const frac = Math.max(0, Math.min(1, (e.clientX - d.rect.left) / d.rect.width));
+        const span = Math.max(0.25, d.origEnd - d.origStart);
+        const targetStart = Math.max(0, Math.min(d.srcDur - span, frac * d.srcDur - span * 0.5));
+        const delta = Number((targetStart - d.origStart).toFixed(3));
+        if (Math.abs(delta) >= 0.05) {
+          editPlan([{ op: "slip", index: d.idx, delta_s: delta }], d.idx);
+        }
+      }
+    };
+    els.qeFilmstripWrap.addEventListener("pointerup", finishStripDrag);
+    els.qeFilmstripWrap.addEventListener("pointercancel", () => {
+      stripDrag = null;
+      if (els.qeFilmstripWindow) els.qeFilmstripWindow.classList.remove("is-dragging");
+    });
+  }
+  if (els.exportPresetsBar) {
+    const EXPORT_PRESETS = {
+      reel: {
+        label: "Instagram Reel 9:16 (30s)",
+        aspect: "9:16",
+        lengthMode: "30",
+        startAtDrop: true,
+        pace: "fast",
+        transitions: "whip",
+        resolution: "1080x1920",
+        target_bitrate: "10M",
+        rust_render: true,
+      },
+      youtube4k: {
+        label: "YouTube 4K 16:9",
+        aspect: "16:9",
+        lengthMode: "full",
+        startAtDrop: false,
+        pace: "auto",
+        transitions: "soft",
+        polish: true,
+        resolution: "3840x2160",
+        target_bitrate: "28M",
+        rust_render: false,
+      },
+      whatsapp: {
+        label: "WhatsApp Compact (720p · 2.5 Mbps)",
+        aspect: "16:9",
+        lengthMode: "45",
+        startAtDrop: false,
+        pace: "medium",
+        transitions: "soft",
+        resolution: "1280x720",
+        target_bitrate: "2500k",
+        rust_render: true,
+      },
+    };
+    for (const btn of els.exportPresetsBar.querySelectorAll(".preset-chip")) {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.preset;
+        const preset = EXPORT_PRESETS[key];
+        if (!preset) return;
+        activeExportPreset = preset;
+        for (const b of els.exportPresetsBar.querySelectorAll(".preset-chip")) {
+          b.classList.toggle("active", b === btn);
+        }
+        if (els.aspect) els.aspect.value = preset.aspect;
+        if (els.lengthMode) {
+          els.lengthMode.value = preset.lengthMode;
+          syncLengthCustomVisibility();
+        }
+        if (els.startAtDrop) els.startAtDrop.checked = Boolean(preset.startAtDrop);
+        if (els.pace) els.pace.value = preset.pace;
+        if (els.transitions) els.transitions.value = preset.transitions;
+        if (preset.polish != null && els.polish) els.polish.checked = Boolean(preset.polish);
+        updateLiveStageAppearance();
+        drawLiveWaveform();
+        if (liveSchedule.length) renderLiveFrame(liveClockT, false);
+        toast(`Preset applied: ${preset.label}`, "ok");
+      });
+    }
   }
   if (els.liveLutEnabled) {
     els.liveLutEnabled.addEventListener("change", () => {
@@ -3932,6 +4166,7 @@
     if (!liveCtrl) continue;
     liveCtrl.addEventListener("change", () => {
       updateLiveStageAppearance();
+      drawLiveWaveform();
       if (liveSchedule.length) renderLiveFrame(liveClockT, false);
     });
   }

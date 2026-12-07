@@ -28,8 +28,9 @@ struct GpmdTrackMeta {
     stts_entries: Vec<(u32, u32)>, // (sample_count, sample_delta)
 }
 
-/// Extract a pure-Rust GPMF `GYRO` stabilization curve for `src[start_s : start_s + dur_s]`.
-/// Returns `None` if `src` has no GoPro `gpmd` track or insufficient `GYRO` samples.
+/// Extract a pure-Rust GPMF `CORI` (360° Horizon Lock) / `GYRO` stabilization curve
+/// for `src[start_s : start_s + dur_s]`.
+/// Returns `None` if `src` has no GoPro `gpmd` track or insufficient IMU samples.
 pub fn compute_gyro_stabilize_curve(
     src: &Path,
     start_s: f64,
@@ -38,7 +39,14 @@ pub fn compute_gyro_stabilize_curve(
     mode: &str,
 ) -> Option<StabilizeCurve> {
     let preset = preset_for(mode)?;
-    let samples = read_gpmd_gyro_window(src, start_s, dur_s)?;
+    let imu = read_gpmd_imu_window(src, start_s, dur_s)?;
+
+    // GoPro Hero 9+ `CORI` quaternion 360° Horizon Lock fast-path!
+    if mode == "horizon" && imu.cori.len() >= 4 {
+        return Some(build_cori_horizon_curve(&imu, dur_s, fps, &preset));
+    }
+
+    let samples = imu.gyro;
     if samples.len() < 12 {
         return None;
     }
@@ -47,9 +55,6 @@ pub fn compute_gyro_stabilize_curve(
     let dt_sample = dur_s / samples.len() as f64;
 
     // Integrate 3-axis angular velocity (rad/s) into cumulative pitch, yaw, roll angles.
-    // GoPro HERO8-13 GYRO axes (after SCAL): typically (Z=yaw/pan, X=pitch/tilt, Y=roll) or
-    // (X, Y, Z) depending on ORIN; we integrate all 3 and map roll -> image rotation,
-    // yaw -> horizontal shift, pitch -> vertical shift.
     let mut cum_yaw = Vec::with_capacity(samples.len());
     let mut cum_pitch = Vec::with_capacity(samples.len());
     let mut cum_roll = Vec::with_capacity(samples.len());
@@ -127,8 +132,147 @@ pub fn compute_gyro_stabilize_curve(
     })
 }
 
-/// Locate the MP4 `gpmd` track and extract `[gx, gy, gz]` (rad/s) samples covering `[start_s, start_s + dur_s]`.
-fn read_gpmd_gyro_window(path: &Path, start_s: f64, dur_s: f64) -> Option<Vec<[f64; 3]>> {
+/// Extract roll angle (radians) from a GoPro `CORI` camera orientation quaternion `[w, x, y, z]`.
+pub fn quaternion_roll_rad(q: [f64; 4]) -> f64 {
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if norm < 1e-9 {
+        return 0.0;
+    }
+    let (w, x, y, z) = (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm);
+    // Roll angle around optical axis relative to world gravity vector.
+    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z))
+}
+
+fn unwrap_angles(angles: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(angles.len());
+    let mut offset = 0.0_f64;
+    let mut prev: Option<f64> = None;
+    for &a in angles {
+        if let Some(p) = prev {
+            let mut diff = a - p;
+            while diff > std::f64::consts::PI {
+                offset -= std::f64::consts::TAU;
+                diff -= std::f64::consts::TAU;
+            }
+            while diff < -std::f64::consts::PI {
+                offset += std::f64::consts::TAU;
+                diff += std::f64::consts::TAU;
+            }
+        }
+        prev = Some(a);
+        out.push(a + offset);
+    }
+    out
+}
+
+fn build_cori_horizon_curve(
+    imu: &GpmdImuWindow,
+    dur_s: f64,
+    fps: f32,
+    preset: &crate::stabilize::StabPreset,
+) -> StabilizeCurve {
+    let n_out = ((dur_s.max(0.2) * fps as f64).round() as usize).max(3);
+    let raw_rolls: Vec<f64> = imu.cori.iter().map(|&q| quaternion_roll_rad(q)).collect();
+    let unwrapped = unwrap_angles(&raw_rolls);
+
+    // Resample CORI roll onto output frame timestamps.
+    let mut frame_roll = Vec::with_capacity(n_out);
+    let last_c = (unwrapped.len() - 1) as f64;
+    for i in 0..n_out {
+        let frac = if n_out > 1 {
+            i as f64 / (n_out - 1) as f64
+        } else {
+            0.0
+        };
+        let pos = frac * last_c;
+        let lo = (pos.floor() as usize).min(unwrapped.len() - 1);
+        let hi = (lo + 1).min(unwrapped.len() - 1);
+        let alpha = pos - lo as f64;
+        frame_roll.push(unwrapped[lo] * (1.0 - alpha) + unwrapped[hi] * alpha);
+    }
+    // Gentle micro-jitter smoothing (0.08s) while preserving full 360° counter-rotation!
+    let smooth_roll = gaussian_smooth_1d(&frame_roll, (0.08 * fps as f64).max(1.2));
+
+    // Optional pitch/yaw translation smoothing from GYRO if also present in the same gpmd track.
+    let (tx_series, ty_series) = if imu.gyro.len() >= 12 {
+        let dt_sample = dur_s / imu.gyro.len() as f64;
+        let mut cum_yaw = Vec::with_capacity(imu.gyro.len());
+        let mut cum_pitch = Vec::with_capacity(imu.gyro.len());
+        let (mut sy, mut sp) = (0.0_f64, 0.0_f64);
+        for &[gx, _gy, gz] in &imu.gyro {
+            sy += gz * dt_sample;
+            sp += gx * dt_sample;
+            cum_yaw.push(sy);
+            cum_pitch.push(sp);
+        }
+        let mut traj_x = Vec::with_capacity(n_out);
+        let mut traj_y = Vec::with_capacity(n_out);
+        let last_g = (imu.gyro.len() - 1) as f64;
+        for i in 0..n_out {
+            let frac = if n_out > 1 {
+                i as f64 / (n_out - 1) as f64
+            } else {
+                0.0
+            };
+            let pos = frac * last_g;
+            let lo = (pos.floor() as usize).min(imu.gyro.len() - 1);
+            let hi = (lo + 1).min(imu.gyro.len() - 1);
+            let a = pos - lo as f64;
+            traj_x.push((cum_yaw[lo] * (1.0 - a) + cum_yaw[hi] * a) / GOPRO_HFOV_RAD);
+            traj_y.push((cum_pitch[lo] * (1.0 - a) + cum_pitch[hi] * a) / GOPRO_VFOV_RAD);
+        }
+        let sigma_frames = (preset.sigma_s * fps as f64).max(2.5);
+        let sm_x = gaussian_smooth_1d(&traj_x, sigma_frames);
+        let sm_y = gaussian_smooth_1d(&traj_y, sigma_frames);
+        let max_shift = preset.max_crop_frac * 0.55;
+        let tx = (0..n_out)
+            .map(|i| max_shift * ((sm_x[i] - traj_x[i]) / max_shift.max(1e-4)).tanh())
+            .collect();
+        let ty = (0..n_out)
+            .map(|i| max_shift * ((sm_y[i] - traj_y[i]) / max_shift.max(1e-4)).tanh())
+            .collect();
+        (tx, ty)
+    } else {
+        (vec![0.0_f64; n_out], vec![0.0_f64; n_out])
+    };
+
+    let mut frames = Vec::with_capacity(n_out);
+    let mut max_zoom = 1.04_f64;
+    let ar = 16.0_f64 / 9.0;
+    for i in 0..n_out {
+        let counter_roll = -smooth_roll[i];
+        let tx_n = tx_series[i];
+        let ty_n = ty_series[i];
+        // Exact inscribed-rectangle scale required so rotated 16:9 frame shows zero black corners.
+        let s = counter_roll.sin().abs();
+        let c = counter_roll.cos().abs();
+        let rot_zoom = (c + s * ar).max(c + s / ar).min(1.52);
+        let shift_zoom = 1.0 / (1.0 - 2.0 * tx_n.abs().max(ty_n.abs())).max(0.75);
+        max_zoom = max_zoom.max(rot_zoom * shift_zoom.min(1.15));
+        frames.push([
+            (tx_n * 100.0) as f32,
+            (ty_n * 100.0) as f32,
+            counter_roll as f32,
+        ]);
+    }
+
+    StabilizeCurve {
+        mode: "horizon".to_string(),
+        fps,
+        zoom: max_zoom.clamp(1.04, 1.56) as f32,
+        frames,
+        source: Some("gpmf_cori_horizon".to_string()),
+    }
+}
+
+#[derive(Default)]
+struct GpmdImuWindow {
+    gyro: Vec<[f64; 3]>,
+    cori: Vec<[f64; 4]>,
+}
+
+/// Locate the MP4 `gpmd` track and extract `GYRO` + `CORI` samples covering `[start_s, start_s + dur_s]`.
+fn read_gpmd_imu_window(path: &Path, start_s: f64, dur_s: f64) -> Option<GpmdImuWindow> {
     let file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
     let mut reader = BufReader::with_capacity(16 * 1024, file);
@@ -138,18 +282,15 @@ fn read_gpmd_gyro_window(path: &Path, start_s: f64, dur_s: f64) -> Option<Vec<[f
         return None;
     }
 
-    // Build per-sample byte offset list from stco + stsc + stsz.
     let offsets = compute_sample_offsets(&track);
     if offsets.is_empty() {
         return None;
     }
-
-    // Build per-sample timestamp intervals from stts.
     let times = compute_sample_times(&track, offsets.len());
     let win_start = start_s.max(0.0);
     let win_end = win_start + dur_s.max(0.2);
 
-    let mut all_gyro: Vec<[f64; 3]> = Vec::new();
+    let mut out = GpmdImuWindow::default();
     for (idx, &(off, size)) in offsets.iter().enumerate() {
         let (t0, t1) = times.get(idx).copied().unwrap_or((0.0, 1.0));
         if t1 < win_start || t0 > win_end {
@@ -166,24 +307,32 @@ fn read_gpmd_gyro_window(path: &Path, start_s: f64, dur_s: f64) -> Option<Vec<[f
             continue;
         }
         let mut chunk_gyro = Vec::new();
-        parse_gpmf_gyro(&buf, 0, buf.len(), &[1.0], &mut chunk_gyro);
-        if chunk_gyro.is_empty() {
-            continue;
-        }
-        // Slice sub-sample range cleanly if sample straddles window edges.
+        let mut chunk_cori = Vec::new();
+        parse_gpmf_imu(&buf, 0, buf.len(), &[1.0], &mut chunk_gyro, &mut chunk_cori);
         let span = (t1 - t0).max(1e-4);
-        let n = chunk_gyro.len();
-        for (i, sample) in chunk_gyro.into_iter().enumerate() {
-            let ts = t0 + (i as f64 / n as f64) * span;
-            if ts >= win_start && ts <= win_end {
-                all_gyro.push(sample);
+        if !chunk_gyro.is_empty() {
+            let n = chunk_gyro.len();
+            for (i, sample) in chunk_gyro.into_iter().enumerate() {
+                let ts = t0 + (i as f64 / n as f64) * span;
+                if ts >= win_start && ts <= win_end {
+                    out.gyro.push(sample);
+                }
+            }
+        }
+        if !chunk_cori.is_empty() {
+            let n = chunk_cori.len();
+            for (i, q) in chunk_cori.into_iter().enumerate() {
+                let ts = t0 + (i as f64 / n as f64) * span;
+                if ts >= win_start && ts <= win_end {
+                    out.cori.push(q);
+                }
             }
         }
     }
-    if all_gyro.is_empty() {
+    if out.gyro.is_empty() && out.cori.is_empty() {
         None
     } else {
-        Some(all_gyro)
+        Some(out)
     }
 }
 
@@ -411,13 +560,15 @@ fn compute_sample_times(track: &GpmdTrackMeta, n_samples: usize) -> Vec<(f64, f6
     out
 }
 
-/// Recursively parse GoPro GPMF KLV atoms and collect scaled 3-axis `GYRO` samples (rad/s).
-pub fn parse_gpmf_gyro(
+/// Recursively parse GoPro GPMF KLV atoms and collect scaled `GYRO` (rad/s) and
+/// Hero 9+ `CORI` camera orientation quaternion `[w, x, y, z]` samples.
+pub fn parse_gpmf_imu(
     blob: &[u8],
     start: usize,
     end: usize,
     inherited_scales: &[f64],
-    out: &mut Vec<[f64; 3]>,
+    out_gyro: &mut Vec<[f64; 3]>,
+    out_cori: &mut Vec<[f64; 4]>,
 ) {
     let mut pos = start;
     let mut scales: Vec<f64> = inherited_scales.to_vec();
@@ -438,7 +589,7 @@ pub fn parse_gpmf_gyro(
 
         if type_byte == 0 {
             let child_scales = if key == b"STRM" { &[1.0][..] } else { &scales };
-            parse_gpmf_gyro(blob, payload_start, payload_end, child_scales, out);
+            parse_gpmf_imu(blob, payload_start, payload_end, child_scales, out_gyro, out_cori);
             continue;
         }
 
@@ -459,7 +610,19 @@ pub fn parse_gpmf_gyro(
                 let x = i16::from_be_bytes([chunk[0], chunk[1]]) as f64 / sx;
                 let y = i16::from_be_bytes([chunk[2], chunk[3]]) as f64 / sy;
                 let z = i16::from_be_bytes([chunk[4], chunk[5]]) as f64 / sz;
-                out.push([x, y, z]);
+                out_gyro.push([x, y, z]);
+            }
+        } else if key == b"CORI" && type_byte == b's' && struct_size >= 8 {
+            let sw = scales.first().copied().unwrap_or(32767.0);
+            let sx = scales.get(1).copied().unwrap_or(sw);
+            let sy = scales.get(2).copied().unwrap_or(sw);
+            let sz = scales.get(3).copied().unwrap_or(sw);
+            for &chunk in payload.as_chunks::<8>().0 {
+                let w = i16::from_be_bytes([chunk[0], chunk[1]]) as f64 / sw;
+                let x = i16::from_be_bytes([chunk[2], chunk[3]]) as f64 / sx;
+                let y = i16::from_be_bytes([chunk[4], chunk[5]]) as f64 / sy;
+                let z = i16::from_be_bytes([chunk[6], chunk[7]]) as f64 / sz;
+                out_cori.push([w, x, y, z]);
             }
         }
     }
@@ -602,6 +765,86 @@ mod tests {
         assert_eq!(curve.frames.len(), 50);
         assert!(curve.zoom > 1.04);
         assert!(curve.frames.iter().any(|f| f[2].abs() > 0.005));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parses_synthetic_gopro_cori_quaternions_for_360_horizon_lock() {
+        // 45-degree camera roll around Z axis: q = [cos(22.5°), 0, 0, sin(22.5°)]
+        let tilt_rad = 45.0_f64.to_radians();
+        let qw = ((tilt_rad * 0.5).cos() * 32767.0).round() as i16;
+        let qz = ((tilt_rad * 0.5).sin() * 32767.0).round() as i16;
+
+        let mut cori_payload = Vec::new();
+        for _ in 0..60 {
+            cori_payload.extend_from_slice(&qw.to_be_bytes());
+            cori_payload.extend_from_slice(&0i16.to_be_bytes());
+            cori_payload.extend_from_slice(&0i16.to_be_bytes());
+            cori_payload.extend_from_slice(&qz.to_be_bytes());
+        }
+        let scal = mk_klv(b"SCAL", b's', 2, 1, &32767i16.to_be_bytes());
+        let cori = mk_klv(b"CORI", b's', 8, 60, &cori_payload);
+        let mut strm_body = scal;
+        strm_body.extend_from_slice(&cori);
+        let strm = mk_klv(b"STRM", 0, 1, strm_body.len() as u16, &strm_body);
+        let devc = mk_klv(b"DEVC", 0, 1, strm.len() as u16, &strm);
+
+        let mdat = mk_box(b"mdat", &devc);
+        let sample_offset = 8u32;
+
+        let mut mdhd = vec![0u8; 24];
+        mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+        let mut stsd = vec![0u8; 24];
+        stsd[12..16].copy_from_slice(b"gpmd");
+
+        let mut stsz = vec![0u8; 16];
+        stsz[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stsz[12..16].copy_from_slice(&(devc.len() as u32).to_be_bytes());
+
+        let mut stco = vec![0u8; 12];
+        stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco[8..12].copy_from_slice(&sample_offset.to_be_bytes());
+
+        let mut stsc = vec![0u8; 20];
+        stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stsc[12..16].copy_from_slice(&1u32.to_be_bytes());
+        stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut stts = vec![0u8; 16];
+        stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stts[12..16].copy_from_slice(&2000u32.to_be_bytes());
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&mk_box(b"stsd", &stsd));
+        stbl_body.extend_from_slice(&mk_box(b"stsz", &stsz));
+        stbl_body.extend_from_slice(&mk_box(b"stco", &stco));
+        stbl_body.extend_from_slice(&mk_box(b"stsc", &stsc));
+        stbl_body.extend_from_slice(&mk_box(b"stts", &stts));
+
+        let minf = mk_box(b"minf", &mk_box(b"stbl", &stbl_body));
+        let mut mdia_body = mk_box(b"mdhd", &mdhd);
+        mdia_body.extend_from_slice(&minf);
+        let trak = mk_box(b"trak", &mk_box(b"mdia", &mdia_body));
+        let moov = mk_box(b"moov", &trak);
+
+        let tmp = std::env::temp_dir().join("aftermovie_gpmf_cori_horizon_test.mp4");
+        let mut full = mdat;
+        full.extend_from_slice(&moov);
+        std::fs::write(&tmp, &full).unwrap();
+
+        let curve = compute_gyro_stabilize_curve(&tmp, 0.0, 2.0, 25.0, "horizon").unwrap();
+        assert_eq!(curve.source.as_deref(), Some("gpmf_cori_horizon"));
+        assert_eq!(curve.mode, "horizon");
+        assert_eq!(curve.frames.len(), 50);
+        // Counter-roll should be close to -45° (-0.7854 rad)!
+        let mid_ang = curve.frames[25][2] as f64;
+        assert!(
+            (mid_ang + tilt_rad).abs() < 0.08,
+            "expected counter-roll ~-{tilt_rad:.3}, got {mid_ang:.3}"
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 }

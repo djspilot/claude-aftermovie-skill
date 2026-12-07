@@ -124,6 +124,7 @@
     liveDeckA: $("#live-deck-a"),
     liveDeckB: $("#live-deck-b"),
     liveStill: $("#live-still"),
+    liveLutCanvas: $("#live-lut-canvas"),
     liveBlackVeil: $("#live-black-veil"),
     liveTitleOverlay: $("#live-title-overlay"),
     liveTitleMain: $("#live-title-main"),
@@ -140,8 +141,10 @@
     liveStabMode: $("#live-stab-mode"),
     liveAutoPreview: $("#live-auto-preview"),
     liveProxyMode: $("#live-proxy-mode"),
+    liveLutEnabled: $("#live-lut-enabled"),
     liveScrubber: $("#live-scrubber"),
     liveScrubberSegments: $("#live-scrubber-segments"),
+    liveScrubberWaveform: $("#live-scrubber-waveform"),
     liveScrubberPlayhead: $("#live-scrubber-playhead"),
     liveQuickEdit: $("#live-quick-edit"),
     liveEditLabel: $("#live-edit-label"),
@@ -151,6 +154,9 @@
     qeSlipBack: $("#qe-slip-back"),
     qeSlipFwd: $("#qe-slip-fwd"),
     qeSlipFwdLg: $("#qe-slip-fwd-lg"),
+    qeFilmstripWrap: $("#qe-filmstrip-wrap"),
+    qeFilmstrip: $("#qe-filmstrip"),
+    qeFilmstripWindow: $("#qe-filmstrip-window"),
     qeTrimShortLg: $("#qe-trim-short-lg"),
     qeTrimShort: $("#qe-trim-short"),
     qeTrimLong: $("#qe-trim-long"),
@@ -160,6 +166,7 @@
     qeTransition: $("#qe-transition"),
     qeTransitionSeg: $("#qe-transition-seg"),
     qeSpotlight: $("#qe-spotlight"),
+    qeSplit: $("#qe-split"),
     qeStabilize: $("#qe-stabilize"),
     qeStabSeg: $("#qe-stab-seg"),
     qePin: $("#qe-pin"),
@@ -1582,6 +1589,305 @@
     return "";
   }
 
+  // -------- Live GPU 3D-LUT (.cube) WebGL Shader Renderer (v0.12) --------
+  const liveLutCache = new Map();
+  const liveLutPending = new Set();
+  let liveLutGl = null;
+  let liveLutGlFailed = false;
+  let liveLutBoundName = "";
+  let liveWaveformData = null;
+  let liveWaveformPath = "";
+  let lastFilmstripPath = "";
+
+  function resolveActiveLutName() {
+    if (els.liveLutEnabled && !els.liveLutEnabled.checked) return "";
+    let raw = (els.lut && els.lut.value) || "";
+    if (!raw && els.theme && els.theme.value && themes.has(els.theme.value)) {
+      raw = themes.get(els.theme.value).lut || "";
+    }
+    if (!raw && currentPlan && currentPlan.lut) raw = String(currentPlan.lut);
+    const cleaned = String(raw || "").trim().toLowerCase().replace(/\.cube$/, "");
+    if (!cleaned || cleaned === "none" || cleaned === "off" || cleaned === "default") {
+      return cleaned === "none" || cleaned === "off" ? "" : "cinematic";
+    }
+    return cleaned;
+  }
+
+  function initLiveLutGl() {
+    if (liveLutGl || liveLutGlFailed || !els.liveLutCanvas) return liveLutGl;
+    try {
+      const gl = els.liveLutCanvas.getContext("webgl", {
+        alpha: false,
+        antialias: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: false,
+      });
+      if (!gl) {
+        liveLutGlFailed = true;
+        return null;
+      }
+      const vsSrc = `
+        attribute vec2 a_pos;
+        varying vec2 v_uv;
+        void main() {
+          v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+      `;
+      const fsSrc = `
+        precision mediump float;
+        uniform sampler2D u_frame;
+        uniform sampler2D u_lut;
+        uniform float u_size;
+        varying vec2 v_uv;
+        vec3 sampleLut3d(vec3 rgb) {
+          float n = u_size;
+          float maxIdx = n - 1.0;
+          vec3 c = clamp(rgb, 0.0, 1.0);
+          float bSlice = c.b * maxIdx;
+          float b0 = floor(bSlice);
+          float b1 = min(maxIdx, b0 + 1.0);
+          float bf = bSlice - b0;
+          float u0 = (b0 * n + c.r * maxIdx + 0.5) / (n * n);
+          float u1 = (b1 * n + c.r * maxIdx + 0.5) / (n * n);
+          float v  = (c.g * maxIdx + 0.5) / n;
+          vec3 col0 = texture2D(u_lut, vec2(u0, v)).rgb;
+          vec3 col1 = texture2D(u_lut, vec2(u1, v)).rgb;
+          return mix(col0, col1, bf);
+        }
+        void main() {
+          vec4 src = texture2D(u_frame, v_uv);
+          gl_FragColor = vec4(sampleLut3d(src.rgb), 1.0);
+        }
+      `;
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) {
+        liveLutGlFailed = true;
+        return null;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        liveLutGlFailed = true;
+        return null;
+      }
+      gl.useProgram(prog);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const locPos = gl.getAttribLocation(prog, "a_pos");
+      gl.enableVertexAttribArray(locPos);
+      gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+      const frameTex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+      const lutTex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, lutTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+      gl.uniform1i(gl.getUniformLocation(prog, "u_frame"), 0);
+      gl.uniform1i(gl.getUniformLocation(prog, "u_lut"), 1);
+
+      liveLutGl = {
+        gl,
+        prog,
+        frameTex,
+        lutTex,
+        uSizeLoc: gl.getUniformLocation(prog, "u_size"),
+      };
+      return liveLutGl;
+    } catch {
+      liveLutGlFailed = true;
+      return null;
+    }
+  }
+
+  function ensureLiveLut(name) {
+    if (!name) return null;
+    if (liveLutCache.has(name)) return liveLutCache.get(name);
+    if (liveLutPending.has(name)) return null;
+    liveLutPending.add(name);
+    fetch(`/api/lut/${encodeURIComponent(name)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((lut) => {
+        if (lut && Number(lut.size) >= 2 && Array.isArray(lut.data)) {
+          liveLutCache.set(name, lut);
+          if (liveSchedule.length) renderLiveFrame(liveClockT, false);
+        }
+      })
+      .catch(() => {})
+      .finally(() => liveLutPending.delete(name));
+    return null;
+  }
+
+  function uploadLutTexture(ctx, lut) {
+    const { gl, lutTex, uSizeLoc } = ctx;
+    const n = Number(lut.size) || 17;
+    const w = n * n;
+    const h = n;
+    const pixels = new Uint8Array(w * h * 4);
+    const data = lut.data;
+    // Adobe .cube ordering: R fastest, then G, then B slowest.
+    let idx = 0;
+    for (let b = 0; b < n; b += 1) {
+      for (let g = 0; g < n; g += 1) {
+        for (let r = 0; r < n; r += 1) {
+          const px = (g * w + (b * n + r)) * 4;
+          pixels[px] = Math.round(Math.max(0, Math.min(1, data[idx] || 0)) * 255);
+          pixels[px + 1] = Math.round(Math.max(0, Math.min(1, data[idx + 1] || 0)) * 255);
+          pixels[px + 2] = Math.round(Math.max(0, Math.min(1, data[idx + 2] || 0)) * 255);
+          pixels[px + 3] = 255;
+          idx += 3;
+        }
+      }
+    }
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, lutTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.uniform1f(uSizeLoc, n);
+  }
+
+  function hideLiveLutCanvas() {
+    if (els.liveLutCanvas) els.liveLutCanvas.classList.add("hidden");
+  }
+
+  function renderLiveLutFrame(sourceEl, xform) {
+    const lutName = resolveActiveLutName();
+    if (!lutName || !sourceEl || !els.liveLutCanvas) {
+      hideLiveLutCanvas();
+      return false;
+    }
+    const lut = ensureLiveLut(lutName);
+    if (!lut) {
+      hideLiveLutCanvas();
+      return false;
+    }
+    const isVideo = sourceEl.tagName === "VIDEO";
+    if (isVideo && sourceEl.readyState < 2) {
+      hideLiveLutCanvas();
+      return false;
+    }
+    const srcW = isVideo ? (sourceEl.videoWidth || 0) : (sourceEl.naturalWidth || 0);
+    const srcH = isVideo ? (sourceEl.videoHeight || 0) : (sourceEl.naturalHeight || 0);
+    if (srcW < 16 || srcH < 16) {
+      hideLiveLutCanvas();
+      return false;
+    }
+    const ctx = initLiveLutGl();
+    if (!ctx) {
+      hideLiveLutCanvas();
+      return false;
+    }
+    try {
+      const { gl, frameTex } = ctx;
+      const scale = Math.min(1, 960 / Math.max(srcW, srcH));
+      const cw = Math.max(16, Math.round(srcW * scale));
+      const ch = Math.max(16, Math.round(srcH * scale));
+      if (els.liveLutCanvas.width !== cw || els.liveLutCanvas.height !== ch) {
+        els.liveLutCanvas.width = cw;
+        els.liveLutCanvas.height = ch;
+      }
+      if (liveLutBoundName !== lutName) {
+        uploadLutTexture(ctx, lut);
+        liveLutBoundName = lutName;
+      }
+      gl.viewport(0, 0, cw, ch);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frameTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      els.liveLutCanvas.classList.remove("hidden");
+      els.liveLutCanvas.style.transform = xform || "none";
+      return true;
+    } catch {
+      hideLiveLutCanvas();
+      return false;
+    }
+  }
+
+  // -------- 60ms Rust Song Waveform Behind Scrubber (v0.12) --------
+  function loadLiveWaveform() {
+    if (!currentSongPath || !els.liveScrubberWaveform) {
+      liveWaveformData = null;
+      liveWaveformPath = "";
+      drawLiveWaveform();
+      return;
+    }
+    if (liveWaveformPath === currentSongPath && liveWaveformData) {
+      drawLiveWaveform();
+      return;
+    }
+    const targetPath = currentSongPath;
+    fetch("/api/media/waveform?buckets=360")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((wf) => {
+        if (wf && Array.isArray(wf.peaks) && currentSongPath === targetPath) {
+          liveWaveformData = wf;
+          liveWaveformPath = targetPath;
+          drawLiveWaveform();
+        }
+      })
+      .catch(() => {});
+  }
+
+  function drawLiveWaveform() {
+    const canvas = els.liveScrubberWaveform;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(240, Math.round((rect.width || 600) * (window.devicePixelRatio || 1)));
+    const h = Math.max(24, Math.round((rect.height || 30) * (window.devicePixelRatio || 1)));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    if (!liveWaveformData || !Array.isArray(liveWaveformData.peaks) || !liveWaveformData.peaks.length) return;
+    const peaks = liveWaveformData.peaks;
+    const songDur = Number(liveWaveformData.duration_s) || liveTotalDur || 1;
+    const startFrac = Math.max(0, Math.min(0.95, liveSongStartOffset / songDur));
+    const endFrac = liveTotalDur > 0
+      ? Math.max(startFrac + 0.02, Math.min(1, (liveSongStartOffset + liveTotalDur) / songDur))
+      : 1;
+    const loIdx = Math.floor(startFrac * peaks.length);
+    const hiIdx = Math.max(loIdx + 1, Math.min(peaks.length, Math.ceil(endFrac * peaks.length)));
+    const slice = peaks.slice(loIdx, hiIdx);
+    const barW = w / Math.max(1, slice.length);
+    const midY = h * 0.5;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.34)";
+    for (let i = 0; i < slice.length; i += 1) {
+      const amp = Math.max(0.06, Math.min(1, Number(slice[i]) || 0));
+      const bh = amp * (h * 0.78);
+      ctx.fillRect(i * barW, midY - bh * 0.5, Math.max(1, barW - 0.6), bh);
+    }
+  }
+
   function updateLiveStageAppearance() {
     if (!els.liveStage) return;
     const aspect = (els.aspect && els.aspect.value) || (currentPlan && currentPlan.aspect) || "16:9";
@@ -2066,6 +2372,27 @@
     if (els.qeSlipFwd) els.qeSlipFwd.disabled = slot.isStill;
     if (els.qeSlipBackLg) els.qeSlipBackLg.disabled = slot.isStill;
     if (els.qeSlipFwdLg) els.qeSlipFwdLg.disabled = slot.isStill;
+    if (els.qeSplit) els.qeSplit.disabled = slot.dur < 0.75;
+
+    // 8-frame Filmstrip Trim / Click-to-Slip bar
+    if (els.qeFilmstripWrap && els.qeFilmstrip && els.qeFilmstripWindow) {
+      if (slot.isStill || !slot.sourcePath) {
+        els.qeFilmstripWrap.classList.add("hidden");
+      } else {
+        els.qeFilmstripWrap.classList.remove("hidden");
+        const srcRow = sources.find((s) => s.path === slot.sourcePath);
+        const srcDur = Math.max(slot.endS, Number(srcRow && srcRow.duration_s) || Math.max(slot.endS + 1, 8));
+        const stripUrl = `/api/media/filmstrip?path=${encodeURIComponent(slot.sourcePath)}&duration=${srcDur.toFixed(2)}`;
+        if (lastFilmstripPath !== stripUrl) {
+          lastFilmstripPath = stripUrl;
+          els.qeFilmstrip.src = stripUrl;
+        }
+        const leftPct = Math.max(0, Math.min(95, (slot.startS / srcDur) * 100));
+        const widthPct = Math.max(6, Math.min(100 - leftPct, ((slot.endS - slot.startS) / srcDur) * 100));
+        els.qeFilmstripWindow.style.left = `${leftPct.toFixed(2)}%`;
+        els.qeFilmstripWindow.style.width = `${widthPct.toFixed(2)}%`;
+      }
+    }
 
     if (els.liveScoreBars) {
       els.liveScoreBars.replaceChildren();
@@ -2303,6 +2630,7 @@
 
     let blackAlpha = 0;
     if (inTransition) {
+      hideLiveLutCanvas();
       const p = Math.max(0, Math.min(1, localT / slot.transitionDur));
       const incomingEl = slot.isStill ? els.liveStill : (act && act.el);
       const outgoingEl = sb && sb.el;
@@ -2371,10 +2699,13 @@
         : (extraScale > 1.0005 ? `scale(${extraScale.toFixed(4)})` : "none");
       const visEl = slot.isStill ? els.liveStill : (act && act.el);
       if (visEl) {
+        const usedGpuLut = renderLiveLutFrame(visEl, xform);
         visEl.style.opacity = "1";
         visEl.style.transform = xform;
-        visEl.style.filter = baseFilter;
+        visEl.style.filter = usedGpuLut ? "" : baseFilter;
         visEl.style.zIndex = "3";
+      } else {
+        hideLiveLutCanvas();
       }
     }
 
@@ -2538,6 +2869,7 @@
       }
     }
     if (els.livePreviewShell) els.livePreviewShell.classList.add("hidden");
+    hideLiveLutCanvas();
   }
 
   function syncLivePreviewWithPlan(plan, editContext = null) {
@@ -2567,6 +2899,7 @@
     const anyStabInPlan = liveSchedule.some((s) => s.stabilizeMode && s.stabilizeMode !== "off");
     updateLiveEnginePill(anyStabInPlan ? "HyperSmooth" : "");
     renderLiveScrubberSegments();
+    loadLiveWaveform();
 
     // Clear stale deck slot bindings so modified start_s/end_s/speed/source always reloads cleanly.
     liveActiveCutIdx = -1;
@@ -2941,6 +3274,7 @@
     }
     els.songSparkline.replaceChildren();
     refreshSongChipActiveState();
+    loadLiveWaveform();
   }
 
   function refreshSongChipActiveState() {
@@ -3499,6 +3833,47 @@
       if (idx >= 0) editPlan([{ op: "toggle_spotlight", index: idx }], idx);
     });
   }
+  function splitActiveCut() {
+    const idx = activeEditCutIndex();
+    if (idx < 0 || !liveSchedule[idx]) return;
+    const slot = liveSchedule[idx];
+    if (slot.dur < 0.75) {
+      toast("Cut is too short to split (< 0.75s)");
+      return;
+    }
+    const localT = liveClockT - slot.tStart;
+    const atOffset = (localT >= 0.35 && localT <= slot.dur - 0.35)
+      ? Number(localT.toFixed(3))
+      : Number((slot.dur * 0.5).toFixed(3));
+    editPlan([{ op: "split", index: idx, at_offset_s: atOffset }], idx);
+  }
+  if (els.qeSplit) {
+    els.qeSplit.addEventListener("click", splitActiveCut);
+  }
+  if (els.qeFilmstripWrap) {
+    els.qeFilmstripWrap.addEventListener("click", (e) => {
+      const idx = activeEditCutIndex();
+      if (idx < 0 || !liveSchedule[idx] || liveSchedule[idx].isStill) return;
+      const slot = liveSchedule[idx];
+      const rect = els.qeFilmstripWrap.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const srcRow = sources.find((s) => s.path === slot.sourcePath);
+      const srcDur = Math.max(slot.endS, Number(srcRow && srcRow.duration_s) || Math.max(slot.endS + 1, 8));
+      const span = Math.max(0.25, slot.endS - slot.startS);
+      const targetStart = Math.max(0, Math.min(srcDur - span, frac * srcDur - span * 0.5));
+      const delta = Number((targetStart - slot.startS).toFixed(3));
+      if (Math.abs(delta) >= 0.05) {
+        editPlan([{ op: "slip", index: idx, delta_s: delta }], idx);
+      }
+    });
+  }
+  if (els.liveLutEnabled) {
+    els.liveLutEnabled.addEventListener("change", () => {
+      if (!els.liveLutEnabled.checked) hideLiveLutCanvas();
+      if (liveSchedule.length) renderLiveFrame(liveClockT, false);
+    });
+  }
   if (els.liveQuikSmoothBtn) {
     els.liveQuikSmoothBtn.addEventListener("click", () => {
       if (!currentPlan) return;
@@ -3760,6 +4135,11 @@
         editPlan([{ op: "slip", index: idx, delta_s: (e.key === "j" || e.key === "J") ? -0.5 : 0.5 }], idx);
         return;
       }
+    }
+    if ((e.key === "s" || e.key === "S") && liveSchedule.length) {
+      e.preventDefault();
+      splitActiveCut();
+      return;
     }
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       if (e.target === els.songSparkline) return;

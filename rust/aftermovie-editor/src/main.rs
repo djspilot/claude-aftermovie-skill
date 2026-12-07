@@ -12,11 +12,15 @@
 //! co-launched Python `SelectionService` worker so every v0.8/v0.9 pipeline feature stays
 //! 100% unified with zero duplication.
 
+mod gpmf_gyro;
+mod lut;
 mod media;
 mod mp4_probe;
+mod plan_engine;
 mod preview;
 mod stabilize;
 mod thumbs;
+mod waveform;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -24,7 +28,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,25 +45,53 @@ const STILL_EXTS: &[&str] = &["heic", "heif", "jpg", "jpeg", "png"];
 const LIVE_MOV_EXTS: &[&str] = &["mov"];
 const SKIP_DIRS: &[&str] = &["__pycache__", ".git", ".aftermovie", "node_modules", ".Trashes"];
 
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Run pure-Rust HyperSmooth stabilization (GPMF GYRO fast-path + multi-core optical fallback)
+    /// directly on a video clip or trim window for fast 1080p/4K final renders.
+    Stabilize {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long, default_value = "quik")]
+        mode: String,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value = "14M")]
+        bitrate: String,
+    },
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "aftermovie-editor", version = "0.9.0")]
+#[command(name = "aftermovie-editor", version = env!("CARGO_PKG_VERSION"))]
 struct Args {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
     /// Folder containing source clips & photos.
     #[arg(long)]
-    clips: PathBuf,
+    clips: Option<PathBuf>,
     /// Local loopback port to bind (0 = ephemeral).
     #[arg(long, default_value_t = 8765)]
     port: u16,
     /// Directory containing index.html, app.js, style.css.
     #[arg(long)]
-    static_dir: PathBuf,
+    static_dir: Option<PathBuf>,
     /// Optional default song path.
     #[arg(long)]
     song: Option<PathBuf>,
     /// Optional loopback URL of the Python SelectionService backend (e.g. http://127.0.0.1:49152).
     #[arg(long)]
     python_backend: Option<String>,
-    /// Optional path to the Python interpreter (for 2-pass HyperSmooth stabilized previews).
+    /// Optional path to the Python interpreter (for legacy compatibility).
     #[arg(long)]
     python_bin: Option<PathBuf>,
     /// Data directory (defaults to ~/.skills-data/aftermovie).
@@ -76,6 +108,11 @@ struct AppState {
     thumb_index: RwLock<HashMap<String, PathBuf>>,
     thumb_sem: Arc<Semaphore>,
     preview: Arc<preview::PreviewEngine>,
+    plan_store: RwLock<plan_engine::PlanStore>,
+    sources_cache: RwLock<Vec<plan_engine::SourceMeta>>,
+    waveforms: waveform::WaveformCache,
+    luts: lut::LutCache,
+    lut_dirs: Vec<PathBuf>,
     python_backend: Option<String>,
     http_client: reqwest::Client,
     workers: usize,
@@ -100,6 +137,17 @@ struct SourceRow {
 #[derive(Deserialize)]
 struct ClipQuery {
     path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilmstripQuery {
+    path: Option<String>,
+    duration: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct WaveformQuery {
+    buckets: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +258,11 @@ async fn handle_engine(State(st): State<Arc<AppState>>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "workers": st.workers,
         "realtime_preview": true,
+        "gpmf_gyro": true,
+        "rust_plan_engine": true,
+        "live_lut": true,
+        "filmstrip": true,
+        "waveform": true,
     }))
 }
 
@@ -257,30 +310,20 @@ async fn handle_sources(State(st): State<Arc<AppState>>) -> Response {
     let clips_root = st.clips_root.clone();
     let st_clone = st.clone();
 
-    // Optionally fetch current plan sources from backend (fast <1ms loopback read).
-    let mut plan_sources: HashSet<String> = HashSet::new();
-    if let Some(ref base) = st.python_backend {
-        if let Ok(resp) = st
-            .http_client
-            .get(format!("{base}/api/plan"))
-            .timeout(std::time::Duration::from_millis(800))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
-                        for ent in entries {
-                            for key in ["source", "origin_still"] {
-                                if let Some(s) = ent.get(key).and_then(|x| x.as_str()) {
-                                    plan_sources.insert(s.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // Prefer native Rust RAM plan sources (0ms); hydrate from Python backend once on cold start.
+    let mut plan_sources: HashSet<String> = st
+        .plan_store
+        .read()
+        .ok()
+        .map(|s| s.plan_source_paths())
+        .unwrap_or_default();
+    if plan_sources.is_empty() && hydrate_plan_from_python(&st).await.is_some() {
+        plan_sources = st
+            .plan_store
+            .read()
+            .ok()
+            .map(|s| s.plan_source_paths())
+            .unwrap_or_default();
     }
 
     let rows_res = tokio::task::spawn_blocking(move || {
@@ -416,6 +459,17 @@ async fn handle_sources(State(st): State<Arc<AppState>>) -> Response {
 
         if let Ok(mut idx) = st_clone.thumb_index.write() {
             *idx = new_index;
+        }
+        let source_metas: Vec<plan_engine::SourceMeta> = rows
+            .iter()
+            .map(|r| plan_engine::SourceMeta {
+                path: r.path.clone(),
+                duration_s: r.duration_s,
+                captured_at: r.captured_at,
+            })
+            .collect();
+        if let Ok(mut sc) = st_clone.sources_cache.write() {
+            *sc = source_metas;
         }
         rows
     })
@@ -713,9 +767,7 @@ async fn handle_preview_prefetch_curves(
     .into_response()
 }
 
-async fn handle_media_song(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    // Check live song path from backend first (user may have changed song in GUI),
-    // falling back to startup `--song`.
+async fn resolve_current_song_path(st: &AppState) -> Option<PathBuf> {
     if let Some(ref base) = st.python_backend {
         if let Ok(resp) = st
             .http_client
@@ -731,16 +783,312 @@ async fn handle_media_song(State(st): State<Arc<AppState>>, headers: HeaderMap) 
                         if let Ok(mut guard) = st.song_path.write() {
                             *guard = Some(pb.clone());
                         }
-                        return media::serve_media_range(&pb, &headers).await;
+                        return Some(pb);
                     }
                 }
             }
         }
     }
-    let cached = st.song_path.read().ok().and_then(|g| g.clone());
-    match cached {
-        Some(p) if p.is_file() => media::serve_media_range(&p, &headers).await,
-        _ => StatusCode::NOT_FOUND.into_response(),
+    st.song_path
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|p| p.is_file())
+}
+
+async fn handle_media_song(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match resolve_current_song_path(&st).await {
+        Some(p) => media::serve_media_range(&p, &headers).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn handle_media_filmstrip(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<FilmstripQuery>,
+) -> Response {
+    let Some(raw) = q.path else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing path"}))).into_response();
+    };
+    let target = match resolve_allowed_media_path(&st, &raw) {
+        Ok(p) => p,
+        Err(StatusCode::FORBIDDEN) => {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))).into_response();
+        }
+        Err(code) => return code.into_response(),
+    };
+    match st.preview.get_or_build_filmstrip(&target, q.duration).await {
+        Some(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            resp
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn handle_media_waveform(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<WaveformQuery>,
+) -> Response {
+    let Some(song_path) = resolve_current_song_path(&st).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "no_song"}))).into_response();
+    };
+    let buckets = q.buckets.unwrap_or(360).clamp(64, 1200);
+    match st.waveforms.get_or_extract(&song_path, buckets).await {
+        Some(data) => {
+            let mut resp = Json(data).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            );
+            resp
+        }
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "waveform_failed"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_lut(
+    State(st): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match st.luts.get_or_load(&name, &st.lut_dirs) {
+        Some(lut_data) => {
+            let mut resp = Json(lut_data).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            resp
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "lut_not_found", "name": name})),
+        )
+            .into_response(),
+    }
+}
+
+async fn hydrate_plan_from_python(st: &AppState) -> Option<Value> {
+    let base = st.python_backend.as_ref()?;
+    let resp = st
+        .http_client
+        .get(format!("{base}/api/plan"))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    if val.get("entries").and_then(|e| e.as_array()).is_some() {
+        if let Ok(mut guard) = st.plan_store.write() {
+            guard.set_active(val.clone());
+            return guard.get_active();
+        }
+    }
+    Some(val)
+}
+
+async fn handle_plan_get(State(st): State<Arc<AppState>>) -> Response {
+    if let Some(plan) = st.plan_store.read().ok().and_then(|g| g.get_active()) {
+        return Json(plan).into_response();
+    }
+    match hydrate_plan_from_python(&st).await {
+        Some(val) => Json(val).into_response(),
+        None => Json(json!({
+            "plan": null,
+            "_history": {"can_undo": false, "can_redo": false}
+        }))
+        .into_response(),
+    }
+}
+
+async fn handle_plan_generate(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(ref base) = st.python_backend else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "python_backend_not_configured"})),
+        )
+            .into_response();
+    };
+    let res = st
+        .http_client
+        .post(format!("{base}/api/plan/generate"))
+        .json(&body)
+        .send()
+        .await;
+    match res {
+        Ok(up) => {
+            let status = StatusCode::from_u16(up.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            match up.json::<Value>().await {
+                Ok(val) => {
+                    if status.is_success() {
+                        if let Some(plan) = val.get("plan").cloned() {
+                            if plan.get("entries").and_then(|e| e.as_array()).is_some() {
+                                if let Ok(mut guard) = st.plan_store.write() {
+                                    guard.set_active(plan);
+                                }
+                            }
+                        }
+                    }
+                    (status, Json(val)).into_response()
+                }
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": "invalid_backend_json", "detail": e.to_string()})),
+                )
+                    .into_response(),
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "backend_unreachable", "detail": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_plan_edit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ops: Vec<Value> = body
+        .get("ops")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Hydrate from Python once if Rust hasn't seen the active plan yet.
+    let has_active = st
+        .plan_store
+        .read()
+        .ok()
+        .is_some_and(|g| g.get_active().is_some());
+    if !has_active {
+        let _ = hydrate_plan_from_python(&st).await;
+    }
+
+    // Catalog-heavy bulk ops (`deduplicate`, `quik_smooth`, `swap`) delegate to Python,
+    // then sync the updated plan back onto Rust's own 50-step Undo/Redo ring.
+    if plan_engine::needs_python_catalog(&ops) {
+        let Some(ref base) = st.python_backend else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "python_backend_not_configured"})),
+            )
+                .into_response();
+        };
+        return match st
+            .http_client
+            .post(format!("{base}/api/plan/edit"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(up) => {
+                let status = StatusCode::from_u16(up.status().as_u16())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                match up.json::<Value>().await {
+                    Ok(val) => {
+                        if status.is_success() && val.get("entries").is_some() {
+                            if let Ok(mut guard) = st.plan_store.write() {
+                                let decorated = guard.push_external_update(val);
+                                return (status, Json(decorated)).into_response();
+                            }
+                        }
+                        (status, Json(val)).into_response()
+                    }
+                    Err(e) => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": "invalid_backend_json", "detail": e.to_string()})),
+                    )
+                        .into_response(),
+                }
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "backend_unreachable", "detail": e.to_string()})),
+            )
+                .into_response(),
+        };
+    }
+
+    let sources = st
+        .sources_cache
+        .read()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let res = match st.plan_store.write() {
+        Ok(mut guard) => guard.apply_ops(&ops, &sources, &st.data_dir),
+        Err(_) => Err("plan store lock poisoned".to_string()),
+    };
+    match res {
+        Ok(updated) => Json(updated).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "bad_request", "detail": msg})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_plan_undo(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let res = match st.plan_store.write() {
+        Ok(mut guard) => guard.undo(&st.data_dir),
+        Err(_) => Err("plan store lock poisoned".to_string()),
+    };
+    match res {
+        Ok(plan) => Json(plan).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "bad_request", "detail": msg})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_plan_redo(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let res = match st.plan_store.write() {
+        Ok(mut guard) => guard.redo(&st.data_dir),
+        Err(_) => Err("plan store lock poisoned".to_string()),
+    };
+    match res {
+        Ok(plan) => Json(plan).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "bad_request", "detail": msg})),
+        )
+            .into_response(),
     }
 }
 
@@ -862,8 +1210,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/engine", get(handle_engine))
         .route("/api/sources", get(handle_sources))
         .route("/api/selection", post(handle_save_selection))
+        .route("/api/plan", get(handle_plan_get))
+        .route("/api/plan/generate", post(handle_plan_generate))
+        .route("/api/plan/edit", post(handle_plan_edit))
+        .route("/api/plan/undo", post(handle_plan_undo))
+        .route("/api/plan/redo", post(handle_plan_redo))
+        .route("/api/lut/{name}", get(handle_lut))
         .route("/api/media/clip", get(handle_media_clip))
         .route("/api/media/song", get(handle_media_song))
+        .route("/api/media/filmstrip", get(handle_media_filmstrip))
+        .route("/api/media/waveform", get(handle_media_waveform))
         .route("/api/preview/segment", get(handle_preview_segment))
         .route("/api/preview/still", get(handle_preview_still))
         .route("/api/preview/prefetch", post(handle_preview_prefetch))
@@ -879,16 +1235,60 @@ fn build_router(state: Arc<AppState>) -> Router {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let clips_root = args
-        .clips
-        .canonicalize()
-        .unwrap_or_else(|_| args.clips.clone());
-    let static_dir = args
-        .static_dir
-        .canonicalize()
-        .unwrap_or_else(|_| args.static_dir.clone());
+
+    // Direct CLI subcommand mode: `aftermovie-editor stabilize --src ... --out ...`
+    if let Some(Cmd::Stabilize {
+        src,
+        out,
+        start,
+        duration,
+        mode,
+        width,
+        height,
+        fps,
+        bitrate,
+    }) = args.cmd
+    {
+        let dur_s = duration
+            .filter(|d| *d > 0.05)
+            .or_else(|| mp4_probe::quick_probe_mp4(&src).duration_s)
+            .unwrap_or(30.0);
+        let use_vt = cfg!(target_os = "macos");
+        let ok = stabilize::stabilize_segment_with_opts(
+            &src,
+            &out,
+            start.max(0.0),
+            dur_s.max(0.1),
+            &mode,
+            width.max(16),
+            height.max(16),
+            fps.clamp(12, 120),
+            &bitrate,
+            use_vt,
+        )
+        .await;
+        if ok {
+            std::process::exit(0);
+        } else {
+            eprintln!("aftermovie-editor stabilize failed for {}", src.display());
+            std::process::exit(1);
+        }
+    }
+
+    let clips_arg = args.clips.unwrap_or_else(|| {
+        eprintln!("error: --clips <PATH> is required in server mode");
+        std::process::exit(2);
+    });
+    let static_arg = args.static_dir.unwrap_or_else(|| {
+        eprintln!("error: --static-dir <PATH> is required in server mode");
+        std::process::exit(2);
+    });
+
+    let clips_root = clips_arg.canonicalize().unwrap_or(clips_arg);
+    let static_dir = static_arg.canonicalize().unwrap_or(static_arg);
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let thumbs_dir = thumbs::default_thumbs_dir(&data_dir);
+    let lut_dirs = lut::default_lut_search_dirs(&static_dir, &data_dir);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -908,6 +1308,11 @@ async fn main() {
         thumb_index: RwLock::new(HashMap::new()),
         thumb_sem: Arc::new(Semaphore::new(workers.clamp(2, 8))),
         preview,
+        plan_store: RwLock::new(plan_engine::PlanStore::default()),
+        sources_cache: RwLock::new(Vec::new()),
+        waveforms: waveform::WaveformCache::default(),
+        luts: lut::LutCache::default(),
+        lut_dirs,
         python_backend: args.python_backend,
         http_client: reqwest::Client::builder()
             .no_proxy()

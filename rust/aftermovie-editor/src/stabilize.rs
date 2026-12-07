@@ -64,6 +64,9 @@ pub struct StabilizeCurve {
     /// percentages of stage width/height (e.g. `1.45` = `+1.45%`) and `angle_rad`
     /// is clockwise rotation in radians.
     pub frames: Vec<[f32; 3]>,
+    /// Tracking source: `"gpmf_gyro"` (200Hz GoPro IMU) or `"optical_flow"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Estimate `(dx, dy, d_angle)` in pixels/radians between two `w x h` luma frames
@@ -274,7 +277,7 @@ fn median(vals: &mut [f64]) -> f64 {
     }
 }
 
-fn gaussian_smooth_1d(data: &[f64], sigma: f64) -> Vec<f64> {
+pub(crate) fn gaussian_smooth_1d(data: &[f64], sigma: f64) -> Vec<f64> {
     let n = data.len();
     if n <= 2 || sigma <= 0.25 {
         return data.to_vec();
@@ -319,6 +322,7 @@ pub fn compute_curve_from_gray(
             fps,
             zoom: 1.0,
             frames: vec![[0.0, 0.0, 0.0]; n],
+            source: None,
         };
     };
     if n < 3 {
@@ -327,6 +331,7 @@ pub fn compute_curve_from_gray(
             fps,
             zoom: 1.0,
             frames: vec![[0.0, 0.0, 0.0]; n],
+            source: Some("optical_flow".to_string()),
         };
     }
 
@@ -386,17 +391,35 @@ pub fn compute_curve_from_gray(
         fps,
         zoom,
         frames,
+        source: Some("optical_flow".to_string()),
     }
 }
 
-/// Fast-decode `160x90` grayscale frames from `src[start_s : start_s + dur_s]` and compute
-/// the pure-Rust 2-pass HyperSmooth `StabilizeCurve`.
+/// Fast-compute a pure-Rust 2-pass HyperSmooth `StabilizeCurve` for `src[start_s : start_s + dur_s]`.
+/// Tries pure-Rust GoPro GPMF `GYRO` extraction first (<2ms, zero video decode), falling back
+/// transparently to `160x90` multi-core optical patch tracking on non-GoPro clips.
 pub async fn compute_stabilize_curve(
     src: &Path,
     start_s: f64,
     dur_s: f64,
     mode: &str,
 ) -> Option<StabilizeCurve> {
+    let src_owned = src.to_path_buf();
+    let mode_gyro = mode.to_string();
+    if let Ok(Some(gyro_curve)) = tokio::task::spawn_blocking(move || {
+        crate::gpmf_gyro::compute_gyro_stabilize_curve(
+            &src_owned,
+            start_s.max(0.0),
+            dur_s.clamp(0.2, 30.0),
+            TRACK_FPS,
+            &mode_gyro,
+        )
+    })
+    .await
+    {
+        return Some(gyro_curve);
+    }
+
     let output = Command::new("ffmpeg")
         .arg("-v")
         .arg("error")
@@ -461,21 +484,43 @@ pub async fn stabilize_segment_native(
     out_h: u32,
     use_videotoolbox: bool,
 ) -> bool {
-    let fps: u32 = 30;
+    stabilize_segment_with_opts(
+        src,
+        out,
+        start_s,
+        dur_s,
+        mode,
+        out_w,
+        out_h,
+        30,
+        "2200k",
+        use_videotoolbox,
+    )
+    .await
+}
+
+/// High-throughput pure-Rust 2-pass HyperSmooth segment stabilizer used for both
+/// 480p previews AND 1080p/4K final renders (`aftermovie-editor stabilize`).
+/// Uses GoPro GPMF `GYRO` natively when present, else multi-core optical patch tracking.
+#[allow(clippy::too_many_arguments)]
+pub async fn stabilize_segment_with_opts(
+    src: &Path,
+    out: &Path,
+    start_s: f64,
+    dur_s: f64,
+    mode: &str,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    bitrate: &str,
+    use_videotoolbox: bool,
+) -> bool {
+    let fps = fps.clamp(15, 60);
     let w = (out_w & !1).max(2) as usize;
     let h = (out_h & !1).max(2) as usize;
     let start = start_s.max(0.0);
     let dur = dur_s.clamp(0.2, 30.0);
 
-    // Decode exact-size RGB24 frames preserving aspect ratio (letterbox-free fit).
-    let vf_in = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=ceil(iw/2)*2:ceil(ih/2)*2,fps={fps}"
-    );
-    // Probe resulting padded size by decoding at exact `w x h` cover-fit? Even cleaner:
-    // keep exact `w x h` by padding only to even dims via a quick fixed scale+pad to w:h:
-    // Actually `force_original_aspect_ratio=decrease` can produce smaller height for ultrawide;
-    // padding to exact `w:h:(ow-iw)/2:(oh-ih)/2` guarantees exact `w * h * 3` bytes per frame!
-    let _ = vf_in;
     let vf_exact = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,fps={fps}"
     );
@@ -507,30 +552,53 @@ pub async fn stabilize_segment_native(
     };
 
     let frame_bytes = w * h * 3;
-    let n_frames = (dec.stdout.len() / frame_bytes).min(900);
+    let n_frames = (dec.stdout.len() / frame_bytes).min(1800);
     if n_frames < 3 {
         return false;
     }
     let raw_rgb = dec.stdout;
     let mode_owned = mode.to_string();
+    let src_owned = src.to_path_buf();
 
-    // Pure-Rust multi-core tracking + bilinear affine warp across all CPU cores!
+    // Pure-Rust multi-core tracking (GPMF gyro first, optical-flow fallback) + bilinear affine warp!
     let warped_buf = match tokio::task::spawn_blocking(move || {
-        // Build tiny 160x90 luma pyramid in parallel.
-        let gray_frames: Vec<Vec<u8>> = (0..n_frames)
-            .into_par_iter()
-            .map(|fi| downsample_rgb_to_gray(&raw_rgb[fi * frame_bytes..(fi + 1) * frame_bytes], w, h, TRACK_W, TRACK_H))
-            .collect();
+        let curve = crate::gpmf_gyro::compute_gyro_stabilize_curve(
+            &src_owned,
+            start,
+            dur,
+            fps as f32,
+            &mode_owned,
+        )
+        .filter(|c| !c.frames.is_empty())
+        .unwrap_or_else(|| {
+            let gray_frames: Vec<Vec<u8>> = (0..n_frames)
+                .into_par_iter()
+                .map(|fi| {
+                    downsample_rgb_to_gray(
+                        &raw_rgb[fi * frame_bytes..(fi + 1) * frame_bytes],
+                        w,
+                        h,
+                        TRACK_W,
+                        TRACK_H,
+                    )
+                })
+                .collect();
+            compute_curve_from_gray(&gray_frames, TRACK_W, TRACK_H, fps as f32, &mode_owned)
+        });
 
-        let curve = compute_curve_from_gray(&gray_frames, TRACK_W, TRACK_H, fps as f32, &mode_owned);
-
+        let c_len = curve.frames.len();
         let mut out_all = vec![0u8; n_frames * frame_bytes];
         out_all
             .par_chunks_mut(frame_bytes)
             .enumerate()
             .for_each(|(fi, dst_frame)| {
                 let src_frame = &raw_rgb[fi * frame_bytes..(fi + 1) * frame_bytes];
-                let [tx_pct, ty_pct, ang] = curve.frames[fi];
+                let ci = if n_frames > 1 && c_len > 1 {
+                    ((fi * (c_len - 1)) / (n_frames - 1)).min(c_len - 1)
+                } else {
+                    0
+                };
+                let [tx_pct, ty_pct, ang] = curve.frames[ci];
                 warp_rgb24_bilinear(
                     src_frame,
                     dst_frame,
@@ -551,12 +619,14 @@ pub async fn stabilize_segment_native(
     };
 
     // Pipe warped RGB24 frames straight into ffmpeg hardware encoder (+ original audio).
-    if encode_rgb24_with_audio(&warped_buf, w, h, fps, src, start, dur, out, use_videotoolbox).await
+    if encode_rgb24_with_audio(&warped_buf, w, h, fps, src, start, dur, out, bitrate, use_videotoolbox)
+        .await
     {
         return true;
     }
     if use_videotoolbox {
-        return encode_rgb24_with_audio(&warped_buf, w, h, fps, src, start, dur, out, false).await;
+        return encode_rgb24_with_audio(&warped_buf, w, h, fps, src, start, dur, out, bitrate, false)
+            .await;
     }
     false
 }
@@ -646,6 +716,7 @@ async fn encode_rgb24_with_audio(
     start: f64,
     dur: f64,
     out: &Path,
+    bitrate: &str,
     use_videotoolbox: bool,
 ) -> bool {
     let mut cmd = Command::new("ffmpeg");
@@ -675,26 +746,27 @@ async fn encode_rgb24_with_audio(
         .arg("-pix_fmt")
         .arg("yuv420p");
 
+    let high_quality = w >= 1200;
     if use_videotoolbox {
         cmd.arg("-c:v")
             .arg("h264_videotoolbox")
             .arg("-b:v")
-            .arg("2200k")
+            .arg(bitrate)
             .arg("-allow_sw")
             .arg("1");
     } else {
         cmd.arg("-c:v")
             .arg("libx264")
             .arg("-preset")
-            .arg("ultrafast")
+            .arg(if high_quality { "veryfast" } else { "ultrafast" })
             .arg("-crf")
-            .arg("25");
+            .arg(if high_quality { "19" } else { "25" });
     }
 
     cmd.arg("-c:a")
         .arg("aac")
         .arg("-b:a")
-        .arg("96k")
+        .arg(if high_quality { "192k" } else { "96k" })
         .arg("-ac")
         .arg("2")
         .arg("-shortest")

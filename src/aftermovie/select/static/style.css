@@ -620,7 +620,8 @@ main,
 .live-bg-blur.hidden { display: none; }
 
 .live-deck,
-.live-still {
+.live-still,
+.live-lut-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -631,9 +632,15 @@ main,
   will-change: opacity, transform, filter;
   pointer-events: none;
 }
-.live-still.hidden { display: none; }
+.live-lut-canvas {
+  z-index: 4;
+  opacity: 1;
+}
+.live-still.hidden,
+.live-lut-canvas.hidden { display: none; }
 .live-stage.cover-fill .live-deck,
-.live-stage.cover-fill .live-still { object-fit: cover; }
+.live-stage.cover-fill .live-still,
+.live-stage.cover-fill .live-lut-canvas { object-fit: cover; }
 
 .live-black-veil {
   position: absolute;
@@ -788,11 +795,22 @@ main,
 }
 .live-scrubber:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .live-scrubber-segments {
+  position: relative;
+  z-index: 1;
   display: flex;
   width: 100%;
   height: 100%;
   gap: 1.5px;
   padding: 2px;
+}
+.live-scrubber-waveform {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0.6;
 }
 .live-seg {
   height: 100%;
@@ -969,13 +987,47 @@ main,
 
 .editor-actions-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
   flex-direction: row;
 }
 .qe-action-btn {
-  padding: 8px 10px;
-  font-size: 12px;
+  padding: 7px 6px;
+  font-size: 11.5px;
+}
+
+/* 8-frame Filmstrip Trim / Click-to-Slip Bar */
+.qe-filmstrip-wrap {
+  position: relative;
+  height: 44px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #0f172a;
+  cursor: pointer;
+  margin-top: 2px;
+}
+.qe-filmstrip-wrap.hidden { display: none; }
+.qe-filmstrip {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0.85;
+  pointer-events: none;
+}
+.qe-filmstrip-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0%;
+  width: 25%;
+  border: 2px solid var(--accent);
+  background: rgba(0, 113, 227, 0.22);
+  border-radius: 4px;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.38);
+  pointer-events: none;
+  transition: left 120ms ease, width 120ms ease;
 }
 .qe-action-btn.active {
   background: var(--success-soft);
